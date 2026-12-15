@@ -2,9 +2,13 @@
 //! the project's hardware notes.
 
 pub mod ec;
+pub mod fan;
 pub mod keyboard;
 pub mod lightbar;
 pub mod monitor;
+pub mod protocol;
+pub mod safety;
+pub mod settings;
 
 #[cfg(windows)]
 mod ec_windows;
@@ -66,5 +70,25 @@ impl std::str::FromStr for Rgb {
         }
         let v = u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?;
         Ok(Rgb { r: (v >> 16) as u8, g: (v >> 8) as u8, b: v as u8 })
+    }
+}
+
+impl std::fmt::Display for Rgb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+    }
+}
+
+/// Stored as text, `#RRGGBB` or a colour name.
+impl serde::Serialize for Rgb {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Rgb {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Rgb, D::Error> {
+        let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+        s.parse().map_err(serde::de::Error::custom)
     }
 }

@@ -10,3 +10,4 @@ publish.workspace = true
 [dependencies]
 lapwind-core = { path = "../lapwind-core" }
 clap = { version = "4", features = ["derive"] }
+interprocess = "2.4.11"

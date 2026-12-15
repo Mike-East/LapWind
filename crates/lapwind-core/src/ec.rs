@@ -1,7 +1,8 @@
 //! Embedded controller access.
 //!
-//! Callers can only write an [`EcWrite`]. It has no variant for fan, power or battery registers,
-//! so a write to one of those does not compile.
+//! Callers can only write an [`EcWrite`]. Its variants cover the light bar, the fan mode (three
+//! known values only) and clearing the known fan control bits. There is no variant for power or
+//! battery registers or for the fan tables, so a write to one of those does not compile.
 
 use crate::{Error, Result};
 
@@ -21,6 +22,7 @@ pub enum ReadReg {
     Fan2High = 0x46C,
     Fan2Low = 0x46D,
     ProjectId = 0x740,
+    FanManual = 0x741,
     LightbarControl = 0x748,
     LightbarRed = 0x749,
     LightbarGreen = 0x74A,
@@ -28,6 +30,8 @@ pub enum ReadReg {
     FanMode = 0x751,
     Fan1Duty = 0x75B,
     Fan2Duty = 0x75C,
+    FanSplit = 0x7C5,
+    FanCurves = 0x7C6,
 }
 
 /// Light bar brightness for one channel, 0-36.
@@ -74,6 +78,61 @@ impl Control {
     }
 }
 
+/// The controller's fan mode register (`0x751`). Only the three tested values exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FanMode {
+    Normal = 0x00,
+    Turbo = 0x10,
+    Boost = 0x40,
+}
+
+impl FanMode {
+    pub fn from_raw(raw: u8) -> Option<FanMode> {
+        [FanMode::Normal, FanMode::Turbo, FanMode::Boost].into_iter().find(|m| *m as u8 == raw)
+    }
+}
+
+/// The fan control bits Lapwind knows about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlBit {
+    /// `0x7C6` bit 2: the firmware follows the custom fan tables.
+    Curves,
+    /// `0x7C5` bit 7: separate tables for the CPU and GPU fans.
+    Split,
+    /// `0x741` bit 0: needed for the fan tables to take effect.
+    Manual,
+}
+
+impl ControlBit {
+    fn place(self) -> (ReadReg, u8) {
+        match self {
+            ControlBit::Curves => (ReadReg::FanCurves, 0x04),
+            ControlBit::Split => (ReadReg::FanSplit, 0x80),
+            ControlBit::Manual => (ReadReg::FanManual, 0x01),
+        }
+    }
+    pub fn register(self) -> ReadReg {
+        self.place().0
+    }
+    pub fn is_set(self, raw: u8) -> bool {
+        raw & self.place().1 != 0
+    }
+}
+
+/// A control register value with one known bit cleared and every other bit as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cleared {
+    bit: ControlBit,
+    value: u8,
+}
+
+impl Cleared {
+    pub(crate) fn new(bit: ControlBit, current: u8) -> Cleared {
+        Cleared { bit, value: current & !bit.place().1 }
+    }
+}
+
 /// Every write this software can make.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EcWrite {
@@ -81,6 +140,8 @@ pub enum EcWrite {
     LightbarRed(Level),
     LightbarGreen(Level),
     LightbarBlue(Level),
+    FanMode(FanMode),
+    ClearControlBit(Cleared),
 }
 
 impl EcWrite {
@@ -90,6 +151,8 @@ impl EcWrite {
             EcWrite::LightbarRed(l) => (ReadReg::LightbarRed, l.0),
             EcWrite::LightbarGreen(l) => (ReadReg::LightbarGreen, l.0),
             EcWrite::LightbarBlue(l) => (ReadReg::LightbarBlue, l.0),
+            EcWrite::FanMode(m) => (ReadReg::FanMode, m as u8),
+            EcWrite::ClearControlBit(c) => (c.bit.register(), c.value),
         }
     }
 }

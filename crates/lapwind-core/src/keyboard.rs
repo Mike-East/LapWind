@@ -47,7 +47,8 @@ fn check(what: &'static str, got: u8, max: u8) -> Result<u8> {
     if got <= max { Ok(got) } else { Err(Error::OutOfRange { what, max, got }) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum Effect {
     Static = 0x01,
@@ -69,7 +70,8 @@ impl Effect {
 }
 
 /// The controller's built-in palette.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum PaletteColour {
     Red = 1,
@@ -82,7 +84,8 @@ pub enum PaletteColour {
     Random = 8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum Direction {
     Right = 1,

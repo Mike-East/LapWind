@@ -1,17 +1,22 @@
 use std::{process::ExitCode, thread, time::Duration, time::Instant};
 
+mod client;
+
 use clap::{Parser, Subcommand, ValueEnum};
 use lapwind_core::{
     Error, Result, Rgb,
     ec::Ec,
+    fan::Mode,
     keyboard::{Brightness, Direction, Effect, Keyboard, PaletteColour, Speed},
     lightbar,
     monitor::Snapshot,
 };
 
-/// Lapwind command-line tool: keyboard RGB, light bar and monitoring for Uniwill GK7NXXR laptops.
+/// Lapwind command-line tool for Uniwill GK7NXXR laptops.
 ///
-/// Fan, power and battery settings are never changed by this version.
+/// `status`, `mode`, `lighting` and `history` talk to the Lapwind service. `reset` does too, and
+/// works directly when the service is not running. The other commands use the hardware
+/// directly, for testing.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -21,6 +26,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// What the service is doing: mode, temperatures, fans, warnings
+    Status,
+    /// Choose the fan mode: quiet, gaming or turbo
+    Mode { mode: Mode },
+    /// Firmware automatic in Quiet; works without the service too (needs administrator rights)
+    Reset,
+    /// Readings the service kept (one every 2 s, up to an hour)
+    History {
+        /// Only the last this many minutes
+        #[arg(long, default_value_t = 5)]
+        minutes: u64,
+    },
+    /// Lighting the service applies when a mode is chosen
+    Lighting(client::LightingArgs),
     /// Keyboard lighting (no administrator rights needed)
     #[command(subcommand)]
     Kbd(Kbd),
@@ -180,6 +199,11 @@ fn monitor(watch: Option<u64>, count: Option<u64>, timing: bool) -> Result<()> {
 
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
+        Command::Status => client::status(),
+        Command::Mode { mode } => client::mode(mode),
+        Command::Reset => client::reset(),
+        Command::History { minutes } => client::history(minutes),
+        Command::Lighting(a) => client::lighting(a),
         Command::Kbd(c) => keyboard(c),
         Command::Lightbar(c) => light_bar(c),
         Command::Monitor { watch, count, timing } => monitor(watch, count, timing),
