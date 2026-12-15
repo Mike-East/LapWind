@@ -2,6 +2,7 @@
 //! (`--console`); running as a Windows service comes with milestone 5.
 
 mod controller;
+mod fans;
 mod logger;
 mod pipe;
 #[cfg(windows)]
@@ -21,7 +22,7 @@ use std::{
 use clap::Parser;
 use lapwind_core::{Error, ec::Ec};
 
-use crate::controller::Controller;
+use crate::{controller::Controller, fans::TableUpdate};
 
 /// Lapwind service: fan modes, safety rules, lighting.
 #[derive(Parser)]
@@ -39,6 +40,10 @@ struct Args {
     /// Stop cleanly after this many minutes, as after Ctrl+C (for unattended checks)
     #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u64).range(1..=1440))]
     run_for: Option<u64>,
+    /// How a loaded fan table is changed: in place with custom curves on, or by loading it
+    /// again (for hardware test 5)
+    #[arg(long, value_enum, default_value_t = TableUpdate::InPlace)]
+    table_update: TableUpdate,
 }
 
 const TICK: Duration = Duration::from_secs(1);
@@ -58,7 +63,7 @@ fn main() -> ExitCode {
     log::info!("Lapwind service {} starting (console mode)", env!("CARGO_PKG_VERSION"));
     let settings = args.settings.unwrap_or_else(|| data_dir().join("settings.toml"));
     let deadline = args.run_for.map(|m| Instant::now() + Duration::from_secs(m * 60));
-    match run(settings, deadline) {
+    match run(settings, deadline, args.table_update) {
         Ok(()) => {
             log::info!("stopped");
             ExitCode::SUCCESS
@@ -70,7 +75,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(settings: PathBuf, deadline: Option<Instant>) -> Result<(), String> {
+fn run(settings: PathBuf, deadline: Option<Instant>, table_update: TableUpdate) -> Result<(), String> {
     if pipe::already_running() {
         return Err("another Lapwind service is already running".into());
     }
@@ -95,7 +100,7 @@ fn run(settings: PathBuf, deadline: Option<Instant>) -> Result<(), String> {
     let (jobs, requests) = mpsc::channel();
     pipe::serve(jobs).map_err(|e| format!("could not open the pipe: {e}"))?;
 
-    let mut ctl = Controller::start(ec, settings);
+    let mut ctl = Controller::start(ec, settings, table_update);
     log::info!("running. Stop with Ctrl+C (closing the window skips the clean hand-back)");
     let mut next = Instant::now();
     while !stop.load(Ordering::SeqCst) {

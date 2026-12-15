@@ -16,6 +16,14 @@ pub const PLAUSIBLE_C: std::ops::RangeInclusive<u8> = 10..=110;
 pub const BAD_TO_FULL_SPEED: u32 = 2;
 /// ... and before Lapwind stops forcing them and leaves the firmware in charge.
 pub const BAD_TO_FIRMWARE: u32 = 60;
+/// A fan asked for at least this speed (percent) ...
+pub const STALL_PERCENT: u8 = 30;
+/// ... reading below this (rpm) ...
+pub const STALL_RPM: u16 = 500;
+/// ... this many times in a row is stalled. A stopped fan takes about 15 s to spin up.
+pub const STALL_READINGS: u32 = 20;
+/// A stall ends once every fan reads at least this, ten times in a row.
+pub const RUNNING_RPM: u16 = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +32,8 @@ pub enum Reason {
     Overheat,
     /// Temperatures could not be read, or made no sense.
     BadReadings,
+    /// A fan far slower than asked.
+    FanStalled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -44,11 +54,30 @@ pub struct SafetyRules {
     hot: u32,
     cool: u32,
     bad: u32,
+    slow: [u32; 2],
+    running: u32,
+    stalled: bool,
 }
 
 impl SafetyRules {
     pub fn verdict(&self) -> Verdict {
         self.verdict
+    }
+
+    /// The fans' speeds (rpm) and the speeds asked of them (percent), before each [`update`].
+    ///
+    /// [`update`]: SafetyRules::update
+    pub fn fans(&mut self, fans: [(u16, u8); 2]) {
+        for (slow, (rpm, pct)) in self.slow.iter_mut().zip(fans) {
+            *slow = if pct >= STALL_PERCENT && rpm < STALL_RPM { *slow + 1 } else { 0 };
+        }
+        if self.slow.iter().any(|&s| s >= STALL_READINGS) {
+            self.stalled = true;
+        }
+        self.running = if fans.iter().all(|f| f.0 >= RUNNING_RPM) { self.running + 1 } else { 0 };
+        if self.stalled && self.running >= RELEASE_READINGS {
+            self.stalled = false;
+        }
     }
 
     /// One reading: `Some((cpu, gpu))` in C, or `None` if it could not be read.
@@ -79,7 +108,20 @@ impl SafetyRules {
             self.verdict = Verdict::FullSpeed(Reason::Overheat);
             return self.verdict;
         }
+        if self.stalled {
+            self.cool = 0;
+            if !matches!(self.verdict, Verdict::FullSpeed(_)) {
+                self.verdict = Verdict::FullSpeed(Reason::FanStalled);
+            }
+            return self.verdict;
+        }
 
+        // A stall that has ended: both fans have turned for ten readings already.
+        if self.verdict == Verdict::FullSpeed(Reason::FanStalled) && cpu.max(gpu) <= RELEASE_AT_C {
+            self.cool = 0;
+            self.verdict = Verdict::Normal;
+            return self.verdict;
+        }
         self.verdict = match self.verdict {
             Verdict::FullSpeed(reason) => {
                 if cpu.max(gpu) <= RELEASE_AT_C {
@@ -194,5 +236,49 @@ mod tests {
         let mut r = SafetyRules::default();
         replay(&mut r, &temps(&[91, 91], 50));
         assert_eq!(replay(&mut r, &[None, None, None]), [FULL; 3]);
+    }
+
+    /// T-CORE-14: a fan that stays far slower than asked must bring full speed (on both fans),
+    /// but a fan spinning up from a stop must not.
+    #[test]
+    fn stalled_fan() {
+        let stalled = Verdict::FullSpeed(Reason::FanStalled);
+        let mut r = SafetyRules::default();
+        // Fan 2 restarting after a stop (test 6): asked for 0% while stopped, then spinning up
+        // for 15 s at 40%. Not a stall.
+        for i in 0..30 {
+            let fan2 = if i < 10 {
+                (0, 0)
+            } else if i < 25 {
+                (300, 40)
+            } else {
+                (1800, 40)
+            };
+            r.fans([(2400, 40), fan2]);
+            assert_eq!(r.update(Some((60, 55))), Verdict::Normal, "reading {i}");
+        }
+        // Asked for 40% and not turning for 20 readings: full speed.
+        let v: Vec<_> = (0..20)
+            .map(|_| {
+                r.fans([(2400, 40), (0, 40)]);
+                r.update(Some((60, 55)))
+            })
+            .collect();
+        assert!(v[..19].iter().all(|x| *x == Verdict::Normal));
+        assert_eq!(v[19], stalled);
+        // Still stalled at full speed: stays.
+        for _ in 0..30 {
+            r.fans([(5100, 100), (0, 100)]);
+            assert_eq!(r.update(Some((60, 55))), stalled);
+        }
+        // Turning again for ten readings, chips cool: full speed ends.
+        let v: Vec<_> = (0..20)
+            .map(|_| {
+                r.fans([(5100, 100), (4700, 100)]);
+                r.update(Some((60, 55)))
+            })
+            .collect();
+        assert!(v[..9].iter().all(|x| *x == stalled));
+        assert!(v[9..].iter().all(|x| *x == Verdict::Normal));
     }
 }

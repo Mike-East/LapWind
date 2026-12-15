@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Rgb,
+    control::FanControl,
     fan::Mode,
     keyboard::{Brightness, Direction, Effect, PaletteColour, Speed},
 };
@@ -18,6 +19,33 @@ pub struct Settings {
     pub mode: Mode,
     /// Lighting applied when each mode is chosen. Absent: lighting is left alone.
     pub lighting: ModeLighting,
+    /// What the fans do in Quiet and Gaming. Turbo is always full speed.
+    pub fans: ModeFans,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModeFans {
+    pub quiet: FanControl,
+    pub gaming: FanControl,
+}
+
+impl ModeFans {
+    /// Turbo has no fan settings: `None`.
+    pub fn get(&self, mode: Mode) -> Option<&FanControl> {
+        match mode {
+            Mode::Quiet => Some(&self.quiet),
+            Mode::Gaming => Some(&self.gaming),
+            Mode::Turbo => None,
+        }
+    }
+    pub fn set(&mut self, mode: Mode, control: FanControl) {
+        match mode {
+            Mode::Quiet => self.quiet = control,
+            Mode::Gaming => self.gaming = control,
+            Mode::Turbo => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -118,6 +146,9 @@ impl Settings {
             if let Some(l) = s.lighting.get(mode) {
                 l.check().map_err(|e| format!("lighting for {}: {e}", mode.name()))?;
             }
+            if let Some(f) = s.fans.get(mode) {
+                f.check(mode).map_err(|e| format!("fans in {}: {e}", mode.name()))?;
+            }
         }
         Ok(s)
     }
@@ -136,7 +167,7 @@ mod tests {
     /// service falls back to the defaults with a warning), never crash it or be half-applied.
     #[test]
     fn damaged_files_are_rejected_whole() {
-        let good = "mode = \"gaming\"\n\n[lighting.gaming.keyboard]\nkind = \"colour\"\ncolour = \"#FF2200\"\nbrightness = 30\n";
+        let good = "mode = \"gaming\"\n\n[lighting.gaming.keyboard]\nkind = \"colour\"\ncolour = \"#FF2200\"\nbrightness = 30\n\n[fans.quiet]\ncontrol = \"curve\"\nsource = \"hotter\"\ncurve = [[50, 30], [70, 50], [80, 80]]\n\n[fans.gaming]\ncontrol = \"target\"\ncpu_c = 80\ngpu_c = 75\n";
         let s = Settings::parse(good).unwrap();
         assert_eq!(s.mode, Mode::Gaming);
         // What the service writes, it reads back the same.
@@ -156,6 +187,14 @@ mod tests {
             "[lighting.turbo.lightbar]\nkind = \"colour\"\ncolour = \"#12345\"\n",
             // A misspelt or unknown setting.
             "mode = \"quiet\"\nfan_speed = 0\n",
+            // Fan settings that break the safety rules, or do not fit the mode.
+            "[fans.quiet]\ncontrol = \"curve\"\nsource = \"cpu\"\ncurve = [[50, 20], [70, 50]]\n",
+            "[fans.quiet]\ncontrol = \"curve\"\nsource = \"cpu\"\ncurve = [[50, 60], [70, 40]]\n",
+            "[fans.gaming]\ncontrol = \"curve\"\nsource = \"separate\"\ncurve = [[50, 40]]\n",
+            "[fans.gaming]\ncontrol = \"target\"\ncpu_c = 95\ngpu_c = 75\n",
+            "[fans.quiet]\ncontrol = \"target\"\ncpu_c = 80\ngpu_c = 75\n",
+            "[fans.turbo]\ncontrol = \"auto\"\n",
+            "[fans.quiet]\ncontrol = \"manual\"\n",
             // Wrong types.
             "mode = 3",
             "[lighting]\nquiet = \"red\"",

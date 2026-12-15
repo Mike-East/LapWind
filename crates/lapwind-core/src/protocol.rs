@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::{fan::Mode, safety::Verdict, settings::Lighting};
+use crate::{control::FanControl, fan::Mode, safety::Verdict, settings::Lighting, target::ChipState};
 
 /// The pipe's name: `\\.\pipe\lapwind` on Windows.
 pub const PIPE_NAME: &str = "lapwind";
@@ -27,7 +27,18 @@ pub enum Request {
     },
     /// Firmware automatic in Quiet: the state to return to when anything is in doubt.
     Reset,
+    /// What the fans do in a mode. With `trial`, and the mode active, the change is undone after
+    /// [`TRIAL_S`] seconds unless [`Request::KeepFans`] arrives first.
+    SetFans {
+        mode: Mode,
+        control: FanControl,
+        trial: bool,
+    },
+    KeepFans,
 }
+
+/// How long a fan change on trial lasts before it is undone.
+pub const TRIAL_S: u64 = 30;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "reply", rename_all = "snake_case")]
@@ -49,6 +60,23 @@ pub struct Status {
     /// Most recent last.
     pub warnings: Vec<Warning>,
     pub uptime_s: u64,
+    pub fans: FanStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FanStatus {
+    /// The setting for the chosen mode.
+    pub control: FanControl,
+    /// Custom tables loaded and switched on.
+    pub active: bool,
+    /// Tables being loaded or changed.
+    pub applying: bool,
+    /// The lowest speed each fan's table now allows, percent.
+    pub floor_percent: Option<[u8; 2]>,
+    /// CPU and GPU, under target temperatures.
+    pub targets: Option<[ChipState; 2]>,
+    /// Seconds left before a change on trial is undone.
+    pub trial_left_s: Option<u64>,
 }
 
 /// One set of readings.

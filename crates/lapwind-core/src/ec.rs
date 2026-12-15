@@ -1,8 +1,9 @@
 //! Embedded controller access.
 //!
 //! Callers can only write an [`EcWrite`]. Its variants cover the light bar, the fan mode (three
-//! known values only) and clearing the known fan control bits. There is no variant for power or
-//! battery registers or for the fan tables, so a write to one of those does not compile.
+//! known values only), the three known fan control bits, and the fan tables (`0xF00`-`0xF5F`,
+//! only as built from a checked curve inside this crate). There is no variant for power or
+//! battery registers, so a write to one of those does not compile.
 
 use crate::{Error, Result};
 
@@ -32,6 +33,7 @@ pub enum ReadReg {
     Fan2Duty = 0x75C,
     FanSplit = 0x7C5,
     FanCurves = 0x7C6,
+    CurveSupport = 0x78E,
 }
 
 /// Light bar brightness for one channel, 0-36.
@@ -133,6 +135,38 @@ impl Cleared {
     }
 }
 
+/// A control register value with one known bit set and every other bit as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Set {
+    bit: ControlBit,
+    value: u8,
+}
+
+impl Set {
+    pub(crate) fn new(bit: ControlBit, current: u8) -> Set {
+        Set { bit, value: current | bit.place().1 }
+    }
+}
+
+/// First address of the fan tables: 96 bytes, fan 1 then fan 2, each 16 upper temperatures,
+/// 16 lower temperatures and 16 duties (0-200).
+pub const TABLE_BASE: u16 = 0xF00;
+pub const TABLE_LEN: usize = 96;
+
+/// One fan table byte. Made only by the `curve` module, from a checked table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableByte {
+    index: u8,
+    value: u8,
+}
+
+impl TableByte {
+    pub(crate) fn new(index: usize, value: u8) -> TableByte {
+        assert!(index < TABLE_LEN, "fan table index {index} out of range");
+        TableByte { index: index as u8, value }
+    }
+}
+
 /// Every write this software can make.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EcWrite {
@@ -142,18 +176,23 @@ pub enum EcWrite {
     LightbarBlue(Level),
     FanMode(FanMode),
     ClearControlBit(Cleared),
+    SetControlBit(Set),
+    Table(TableByte),
 }
 
 impl EcWrite {
-    fn target(self) -> (ReadReg, u8) {
-        match self {
+    fn target(self) -> (u16, u8) {
+        let (reg, value) = match self {
             EcWrite::LightbarControl(c) => (ReadReg::LightbarControl, c.0),
             EcWrite::LightbarRed(l) => (ReadReg::LightbarRed, l.0),
             EcWrite::LightbarGreen(l) => (ReadReg::LightbarGreen, l.0),
             EcWrite::LightbarBlue(l) => (ReadReg::LightbarBlue, l.0),
             EcWrite::FanMode(m) => (ReadReg::FanMode, m as u8),
             EcWrite::ClearControlBit(c) => (c.bit.register(), c.value),
-        }
+            EcWrite::SetControlBit(s) => (s.bit.register(), s.value),
+            EcWrite::Table(t) => return (TABLE_BASE + u16::from(t.index), t.value),
+        };
+        (reg as u16, value)
     }
 }
 
@@ -190,6 +229,12 @@ impl Ec {
         self.port.read(reg as u16)
     }
 
+    /// Reads one fan table byte, 0-95.
+    pub fn read_table(&self, index: usize) -> Result<u8> {
+        assert!(index < TABLE_LEN, "fan table index {index} out of range");
+        self.port.read(TABLE_BASE + index as u16)
+    }
+
     /// Reads a two-byte value, repeating if the high byte changed in between.
     pub fn read_u16(&self, high: ReadReg, low: ReadReg) -> Result<u16> {
         let mut hi = self.read(high)?;
@@ -206,11 +251,11 @@ impl Ec {
 
     /// Writes, then reads back to check the value was accepted.
     pub fn write(&self, write: EcWrite) -> Result<()> {
-        let (reg, value) = write.target();
-        self.port.write(reg as u16, value)?;
-        let got = self.read(reg)?;
+        let (addr, value) = write.target();
+        self.port.write(addr, value)?;
+        let got = self.port.read(addr)?;
         if got != value {
-            return Err(Error::NotApplied { reg: reg as u16, wrote: value, got });
+            return Err(Error::NotApplied { reg: addr, wrote: value, got });
         }
         Ok(())
     }

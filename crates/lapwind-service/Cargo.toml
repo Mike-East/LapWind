@@ -18,3 +18,6 @@ log = "0.4.35"
 serde = { version = "1.0.230", features = ["derive"] }
 windows-service = "0.8.1"
 wmi = "0.18"
+
+[dev-dependencies]
+lapwind-core = { path = "../lapwind-core", features = ["fake"] }

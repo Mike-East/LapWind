@@ -16,6 +16,8 @@ struct State {
     regs: HashMap<u16, u8>,
     writes: Vec<(u16, u8)>,
     ignore_writes: bool,
+    stuck: HashMap<u16, u8>,
+    calls: usize,
 }
 
 /// Cloning gives another handle to the same pretend controller.
@@ -57,6 +59,16 @@ impl FakeController {
         self.state().ignore_writes = ignore;
     }
 
+    /// This register always reads `value` and ignores writes, like a byte that will not stick.
+    pub fn stick(&self, addr: u16, value: u8) {
+        self.state().stuck.insert(addr, value);
+    }
+
+    /// Controller calls (reads and writes) so far.
+    pub fn calls(&self) -> usize {
+        self.state().calls
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         // A test that panicked while holding the lock has already failed.
         self.0.lock().unwrap_or_else(|e| e.into_inner())
@@ -65,13 +77,16 @@ impl FakeController {
 
 impl RawPort for FakeController {
     fn read(&self, addr: u16) -> Result<u8> {
-        Ok(self.get(addr))
+        let mut s = self.state();
+        s.calls += 1;
+        Ok(*s.stuck.get(&addr).or_else(|| s.regs.get(&addr)).unwrap_or(&0))
     }
 
     fn write(&self, addr: u16, value: u8) -> Result<()> {
         let mut s = self.state();
+        s.calls += 1;
         s.writes.push((addr, value));
-        if !s.ignore_writes {
+        if !s.ignore_writes && !s.stuck.contains_key(&addr) {
             s.regs.insert(addr, value);
         }
         Ok(())

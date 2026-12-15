@@ -14,7 +14,7 @@ use lapwind_core::{
 
 /// Lapwind command-line tool for Uniwill GK7NXXR laptops.
 ///
-/// `status`, `mode`, `lighting` and `history` talk to the Lapwind service. `reset` does too, and
+/// `status`, `mode`, `lighting`, `fans`, `keep` and `history` talk to the Lapwind service. `reset` does too, and
 /// works directly when the service is not running. The other commands use the hardware
 /// directly, for testing.
 #[derive(Parser)]
@@ -27,7 +27,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// What the service is doing: mode, temperatures, fans, warnings
-    Status,
+    Status {
+        /// As one line of JSON, for scripts
+        #[arg(long)]
+        json: bool,
+    },
     /// Choose the fan mode: quiet, gaming or turbo
     Mode { mode: Mode },
     /// Firmware automatic in Quiet; works without the service too (needs administrator rights)
@@ -40,6 +44,11 @@ enum Command {
     },
     /// Lighting the service applies when a mode is chosen
     Lighting(client::LightingArgs),
+    /// What the fans do in Quiet or Gaming: firmware automatic, a curve, or target temperatures.
+    /// A change to the active mode is undone after 30 s unless kept with `keep`
+    Fans(client::FansArgs),
+    /// Keep the fan setting on trial
+    Keep,
     /// Keyboard lighting (no administrator rights needed)
     #[command(subcommand)]
     Kbd(Kbd),
@@ -199,11 +208,13 @@ fn monitor(watch: Option<u64>, count: Option<u64>, timing: bool) -> Result<()> {
 
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
-        Command::Status => client::status(),
+        Command::Status { json } => client::status(json),
         Command::Mode { mode } => client::mode(mode),
         Command::Reset => client::reset(),
         Command::History { minutes } => client::history(minutes),
         Command::Lighting(a) => client::lighting(a),
+        Command::Fans(a) => client::fans(a),
+        Command::Keep => client::keep(),
         Command::Kbd(c) => keyboard(c),
         Command::Lightbar(c) => light_bar(c),
         Command::Monitor { watch, count, timing } => monitor(watch, count, timing),
