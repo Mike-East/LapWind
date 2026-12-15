@@ -1,0 +1,79 @@
+//! A pretend controller for tests: registers held in memory, every write recorded.
+//!
+//! Available to other crates with the `fake` feature. It goes through [`Ec`] like the real
+//! controller, so the same checks apply.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+use super::{Ec, PROJECT_GK7NXXR, RawPort, ReadReg};
+use crate::Result;
+
+#[derive(Default)]
+struct State {
+    regs: HashMap<u16, u8>,
+    writes: Vec<(u16, u8)>,
+    ignore_writes: bool,
+}
+
+/// Cloning gives another handle to the same pretend controller.
+#[derive(Clone, Default)]
+pub struct FakeController(Arc<Mutex<State>>);
+
+impl FakeController {
+    /// A GK7NXXR with these registers set. Every other register reads 0.
+    pub fn new(regs: &[(u16, u8)]) -> FakeController {
+        let f = FakeController::default();
+        f.set(ReadReg::ProjectId as u16, PROJECT_GK7NXXR);
+        for &(addr, value) in regs {
+            f.set(addr, value);
+        }
+        f
+    }
+
+    /// Connects as [`Ec::open`] would, including the model check.
+    pub fn ec(&self) -> Result<Ec> {
+        Ec::with_port(Box::new(self.clone()))
+    }
+
+    /// Changes a register as the hardware might, for example a temperature.
+    pub fn set(&self, addr: u16, value: u8) {
+        self.state().regs.insert(addr, value);
+    }
+
+    pub fn get(&self, addr: u16) -> u8 {
+        *self.state().regs.get(&addr).unwrap_or(&0)
+    }
+
+    /// Every write so far, in order.
+    pub fn writes(&self) -> Vec<(u16, u8)> {
+        self.state().writes.clone()
+    }
+
+    /// When on, writes are recorded but have no effect, like a controller that refuses them.
+    pub fn ignore_writes(&self, ignore: bool) {
+        self.state().ignore_writes = ignore;
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        // A test that panicked while holding the lock has already failed.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl RawPort for FakeController {
+    fn read(&self, addr: u16) -> Result<u8> {
+        Ok(self.get(addr))
+    }
+
+    fn write(&self, addr: u16, value: u8) -> Result<()> {
+        let mut s = self.state();
+        s.writes.push((addr, value));
+        if !s.ignore_writes {
+            s.regs.insert(addr, value);
+        }
+        Ok(())
+    }
+}

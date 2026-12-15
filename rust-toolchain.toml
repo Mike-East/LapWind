@@ -1,0 +1,6 @@
+# Stable only, with no extra components (see CONTRIBUTING.md, section 1).
+# "stable" rather than a fixed version, so no second toolchain is installed.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
