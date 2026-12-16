@@ -1,6 +1,8 @@
 //! Keyboard RGB: ITE 8291 rev 0.03 over USB HID. Needs no special rights on Windows.
 //! The controller's "save" flag is never set, so nothing is stored in it.
 
+use std::time::Duration;
+
 use crate::{Error, Result, Rgb};
 
 const VID: u16 = 0x048D;
@@ -22,6 +24,18 @@ const CMD_ROW: u8 = 0x16;
 const CMD_GET_EFFECT: u8 = 0x88;
 const EFFECT_PER_KEY: u8 = 0x33;
 const NO_SAVE: u8 = 0;
+/// Writes tried before giving up.
+const ATTEMPTS: usize = 3;
+/// Pauses that give the controller time to act on a command before the next one.
+const AFTER_EFFECT: Duration = Duration::from_millis(30);
+const BETWEEN_REPORTS: Duration = Duration::from_millis(3);
+const BEFORE_CHECK: Duration = Duration::from_millis(20);
+
+fn pause(d: Duration) {
+    if !cfg!(test) {
+        std::thread::sleep(d);
+    }
+}
 
 /// 0-50.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,20 +188,49 @@ impl Keyboard {
 
     /// One colour on every key.
     pub fn solid(&self, colour: Rgb, b: Brightness) -> Result<()> {
-        self.command(&[CMD_EFFECT, 0x02, EFFECT_PER_KEY, 0, b.0, 0, 0, NO_SAVE])?;
         let report = row_report(&[colour; COLS]);
-        for row in 0..ROWS {
-            self.command(&[CMD_ROW, 0, row])?;
-            self.port.output(&report)?;
+        self.confirmed(EFFECT_PER_KEY, b, || {
+            self.command(&[CMD_EFFECT, 0x02, EFFECT_PER_KEY, 0, b.0, 0, 0, NO_SAVE])?;
+            pause(AFTER_EFFECT);
+            for row in 0..ROWS {
+                self.command(&[CMD_ROW, 0, row])?;
+                pause(BETWEEN_REPORTS);
+                self.port.output(&report)?;
+                pause(BETWEEN_REPORTS);
+            }
+            Ok(())
+        })
+    }
+
+    /// Sends, then reads back the effect and brightness, sending again (up to [`ATTEMPTS`] in
+    /// all) until the controller shows them: it drops some writes that come too close together.
+    fn confirmed(&self, effect: u8, b: Brightness, send: impl Fn() -> Result<()>) -> Result<()> {
+        let mut last = None;
+        for _ in 0..ATTEMPTS {
+            send()?;
+            pause(BEFORE_CHECK);
+            match self.state() {
+                // What the controller reports for per-key colour is not yet recorded, so only the
+                // built-in effects are checked by number.
+                Ok(s) if s.on && s.brightness == b.0 && (effect == EFFECT_PER_KEY || s.effect == effect) => {
+                    return Ok(());
+                }
+                Ok(s) => last = Some(s.raw),
+                Err(_) => {}
+            }
         }
-        Ok(())
+        Err(Error::Platform(format!(
+            "keyboard: the setting did not take after {ATTEMPTS} tries (controller reports {last:02X?})"
+        )))
     }
 
     /// Colour and direction are ignored by effects that do not use them.
     pub fn effect(&self, e: Effect, s: Speed, b: Brightness, c: PaletteColour, d: Direction) -> Result<()> {
         let colour = if e.uses_colour() { c as u8 } else { 0 };
         let direction = if e == Effect::Wave { d as u8 } else { 0 };
-        self.command(&[CMD_EFFECT, 0x02, e as u8, s.0, b.0, colour, direction, NO_SAVE])
+        self.confirmed(e as u8, b, || {
+            self.command(&[CMD_EFFECT, 0x02, e as u8, s.0, b.0, colour, direction, NO_SAVE])
+        })
     }
 }
 
@@ -229,7 +272,8 @@ mod tests {
     /// lighting change and wear it out.
     #[test]
     fn never_sets_the_save_flag() {
-        let m = Mock::default();
+        // The controller confirms: on, static effect, brightness 22.
+        let m = Mock(Rc::default(), [0, CMD_GET_EFFECT, 0x02, 0x01, 5, 22, 8, 0, 0]);
         let k = keyboard(&m);
         let b = Brightness::new(22).unwrap();
         k.effect(Effect::Static, Speed::new(5).unwrap(), b, PaletteColour::Random, Direction::Right).unwrap();
@@ -239,5 +283,20 @@ mod tests {
         assert_eq!(effect_commands.len(), 2);
         assert!(effect_commands.iter().all(|r| r[8] == NO_SAVE));
         assert_eq!(sent[0], [0, 0x08, 0x02, 0x01, 5, 22, 8, 0, 0]);
+    }
+
+    /// T-CORE-15: a write the keyboard drops would leave the old lighting on with no sign of it
+    /// (seen 2026-12-15: settings needed several tries).
+    #[test]
+    fn resends_until_the_keyboard_confirms_then_reports() {
+        // Always reports brightness 10, never the 22 asked for.
+        let m = Mock(Rc::default(), [0, CMD_GET_EFFECT, 0x02, 0x01, 5, 10, 8, 0, 0]);
+        let k = keyboard(&m);
+        let b = Brightness::new(22).unwrap();
+        assert!(k.solid(Rgb { r: 255, g: 0, b: 0 }, b).is_err());
+        let sent = m.0.borrow();
+        let effects = sent.iter().filter(|r| r.len() == 9 && r[1] == CMD_EFFECT).count();
+        let rows = sent.iter().filter(|r| r.len() == ROW_REPORT).count();
+        assert_eq!((effects, rows), (ATTEMPTS, ATTEMPTS * usize::from(ROWS)));
     }
 }

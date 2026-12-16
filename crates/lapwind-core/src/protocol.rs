@@ -3,10 +3,22 @@
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::{control::FanControl, fan::Mode, safety::Verdict, settings::Lighting, target::ChipState};
+use crate::{
+    control::FanControl,
+    fan::Mode,
+    safety::Verdict,
+    settings::{Lighting, Settings},
+    target::ChipState,
+};
 
 /// The pipe's name: `\\.\pipe\lapwind` on Windows.
 pub const PIPE_NAME: &str = "lapwind";
+
+/// The pipe to use: [`PIPE_NAME`], or `LAPWIND_PIPE` when set, so a demo service and its clients
+/// can run beside a real one.
+pub fn pipe_name() -> String {
+    std::env::var("LAPWIND_PIPE").unwrap_or_else(|_| PIPE_NAME.into())
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
@@ -15,10 +27,20 @@ pub enum Request {
     SetMode {
         mode: Mode,
     },
-    /// Lighting stored for a mode, applied now if that mode is active. `None` leaves lighting
-    /// alone in that mode.
+    /// Saves a lighting: the one for every mode (`mode` is `None`), or one mode's own, used while
+    /// per-mode lighting is on. Shown at once if it is the lighting in use.
     SetLighting {
-        mode: Mode,
+        mode: Option<Mode>,
+        lighting: Lighting,
+    },
+    /// Turns per-mode lighting (an advanced choice) on or off. Turning it on starts every mode
+    /// without its own lighting as a copy of the lighting for every mode.
+    SetLightingPerMode {
+        on: bool,
+    },
+    /// Shows a lighting on the keyboard and light bar without saving it, while it is being
+    /// edited; `None` goes back to the lighting in use. A mode change also ends it.
+    PreviewLighting {
         lighting: Option<Lighting>,
     },
     /// Readings newer than `since` (seconds since 1970), or the whole last hour.
@@ -35,6 +57,11 @@ pub enum Request {
         trial: bool,
     },
     KeepFans,
+    /// Every mode's stored settings, as in force now (a setting on trial included).
+    Settings,
+    /// The laptop's mode button was pressed. Sent by the service to itself, never over the pipe.
+    #[serde(skip)]
+    ModeButton,
 }
 
 /// How long a fan change on trial lasts before it is undone.
@@ -45,6 +72,7 @@ pub const TRIAL_S: u64 = 30;
 pub enum Reply {
     Status(Box<Status>),
     History { samples: Vec<Reading> },
+    Settings(Box<Settings>),
     Done { message: String },
     Error { message: String },
 }

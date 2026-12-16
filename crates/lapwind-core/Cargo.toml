@@ -8,10 +8,13 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-# A pretend controller for other crates' tests (`ec::fake`).
+# A pretend controller (`ec::fake`), for tests and the service's `--demo` mode.
 fake = []
+# The pipe client used by the app and the command-line tool (`client`).
+client = ["dep:interprocess"]
 
 [dependencies]
+interprocess = { version = "2.4.11", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2"

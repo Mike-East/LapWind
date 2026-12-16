@@ -8,13 +8,17 @@
 
 use std::{
     collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use lapwind_core::{
     control::{FanControl, FanRule, Source, target_base_curve},
-    curve::{Curve, FanTable, HYSTERESIS_C, MIN_PERCENT, Point, TableJob},
-    ec::{ControlBit, Ec},
+    curve::{Curve, FanTable, HYSTERESIS_C, Known, MIN_PERCENT, Point, TableJob},
+    ec::{ControlBit, Ec, TABLE_LEN},
     fan::{self, Mode},
     protocol::Reading,
     target::{ChipState, TargetController},
@@ -32,6 +36,8 @@ const DOWN_STEP: u8 = 2;
 const DOWN_EVERY_S: f32 = 5.0;
 /// Controller calls a table job may make in one step: about 1.2 s.
 pub const CALLS_PER_STEP: usize = 8;
+/// Table bytes read per step while the firmware runs the fans: about 0.45 s, all known in 32 steps.
+const LEARN_PER_STEP: usize = 3;
 /// After loading, the fans get this long before checking that they follow their tables ...
 const FOLLOW_AFTER: Duration = Duration::from_secs(40);
 /// ... then a fan this far (percent) below its table for this many readings in a row is reported.
@@ -70,6 +76,11 @@ pub struct Fans {
     update: TableUpdate,
     loaded: Option<Loaded>,
     job: Option<Pending>,
+    /// What the controller's tables hold, as far as Lapwind has read or written them. They stay
+    /// there with curves off, so a later load (switching back to a mode) only spot-checks them.
+    known: Box<Known>,
+    /// Commands waiting for the control loop: a table job stops between calls for them.
+    waiting: Option<Arc<AtomicUsize>>,
     recent: VecDeque<[u8; 2]>,
     target: Option<TargetController>,
     retry_at: Option<Instant>,
@@ -89,6 +100,8 @@ impl Fans {
             update,
             loaded: None,
             job: None,
+            known: Box::new([None; TABLE_LEN]),
+            waiting: None,
             recent: VecDeque::with_capacity(AVERAGE_OF),
             target: None,
             retry_at: None,
@@ -98,6 +111,15 @@ impl Fans {
             slow: [0; 2],
             warned_slow: [false; 2],
         }
+    }
+
+    /// Lets table jobs stop early while commands wait (counted in `waiting`).
+    pub fn interrupt_with(&mut self, waiting: Arc<AtomicUsize>) {
+        self.waiting = Some(waiting);
+    }
+
+    fn command_waiting(&self) -> bool {
+        self.waiting.as_ref().is_some_and(|w| w.load(Ordering::SeqCst) > 0)
     }
 
     /// Custom tables loaded and switched on.
@@ -123,11 +145,38 @@ impl Fans {
         self.retry_at = None;
     }
 
+    /// While the firmware runs the fans, reads a few table bytes not yet known, so the next switch
+    /// to custom control only spot-checks them. Reading changes nothing.
+    fn learn(&mut self, ec: &Ec) {
+        let unknown: Vec<usize> =
+            (0..TABLE_LEN).filter(|&i| self.known[i].is_none()).take(LEARN_PER_STEP).collect();
+        for i in unknown {
+            if self.command_waiting() {
+                return;
+            }
+            match ec.read_table(i) {
+                Ok(v) => self.known[i] = Some(v),
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Stops the job under way, keeping what it learnt of the tables. True if there was one.
+    fn drop_job(&mut self) -> bool {
+        match self.job.take() {
+            Some(p) => {
+                *self.known = *p.job.known();
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Custom curves off: the firmware's own table runs the fans. Any job under way is dropped;
     /// the tables stay in the controller, unused.
     pub fn hand_back(&mut self, ec: &Ec, warn: Warn) {
         self.target = None;
-        let had_job = self.job.take().is_some();
+        let had_job = self.drop_job();
         if self.loaded.take().is_some() || had_job {
             match fan::firmware_automatic(ec) {
                 Ok(_) => log::info!("custom fan control off: firmware automatic"),
@@ -170,6 +219,7 @@ impl Fans {
 
         let Some((control, mode)) = want.filter(|(c, _)| **c != FanControl::Auto) else {
             self.hand_back(ec, warn);
+            self.learn(ec);
             return;
         };
         if self.retry_at.is_some_and(|t| now < t) {
@@ -180,7 +230,7 @@ impl Fans {
         // the firmware is in charge until the next load. A change in place always finishes (it
         // is short, and every state on the way is safe).
         if self.job.as_ref().is_some_and(|p| !p.job.in_place() && !fits(&p.control, p.mode)) {
-            self.job = None;
+            self.drop_job();
         }
         let mut same = self.loaded.as_ref().is_some_and(|l| fits(&l.control, l.mode));
         if same && self.job.is_none() && self.steps.is_multiple_of(CHECK_ON_EVERY) && !self.still_on(ec, warn)
@@ -257,7 +307,7 @@ impl Fans {
         };
         let job = match in_place {
             Some(j) => j,
-            None => match TableJob::load(&tables) {
+            None => match TableJob::load_known(&tables, &self.known) {
                 Ok(j) => {
                     // Curves go off for the load.
                     self.loaded = None;
@@ -276,11 +326,17 @@ impl Fans {
 
     /// Carries the job under way on by one share of controller calls.
     fn run_job(&mut self, ec: &Ec, mode: Mode, warn: Warn) {
+        let waiting = self.waiting.clone();
+        let stop = || waiting.as_ref().is_some_and(|w| w.load(Ordering::SeqCst) > 0);
         let Some(p) = &mut self.job else { return };
-        match p.job.run(ec, CALLS_PER_STEP) {
+        match p.job.run_unless(ec, CALLS_PER_STEP, &stop) {
             Ok(false) => {}
             Ok(true) => {
                 let Some(p) = self.job.take() else { return };
+                *self.known = *p.job.known();
+                if p.job.rechecked() {
+                    log::warn!("the fan tables were not as Lapwind left them; every byte was checked");
+                }
                 let n = p.job.changed();
                 let kept = self
                     .loaded
@@ -311,6 +367,7 @@ impl Fans {
             Err(e) => {
                 // The job has already left the firmware in charge.
                 self.job = None;
+                *self.known = [None; TABLE_LEN];
                 self.loaded = None;
                 self.target = None;
                 self.retry_at = Some(Instant::now() + RETRY_AFTER);

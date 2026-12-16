@@ -4,13 +4,14 @@
 use std::{
     collections::VecDeque,
     path::PathBuf,
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
 
 use lapwind_core::{
     control::FanControl,
-    ec::{Ec, FanMode},
+    ec::{ControlBit, Ec, FanMode, ReadReg},
     fan::{self, Mode},
     keyboard::{Brightness, Keyboard, Speed},
     lightbar,
@@ -37,6 +38,15 @@ struct Trial {
     previous: FanControl,
 }
 
+/// What clients read (status, settings, history), published by the loop after every round and
+/// command, so the pipe answers these at once instead of waiting for the loop.
+#[derive(Default)]
+pub struct Board {
+    pub status: Option<Status>,
+    pub settings: Option<Settings>,
+    pub history: VecDeque<Reading>,
+}
+
 pub struct Controller {
     ec: Ec,
     settings: Settings,
@@ -48,9 +58,16 @@ pub struct Controller {
     applied: Option<FanMode>,
     /// Another program set a fan mode Lapwind does not know: leave it until the user chooses.
     hold_off: bool,
+    /// Left by a command for [`Controller::finish`].
+    fans_due: bool,
+    lighting_due: bool,
+    /// A lighting shown while it is edited, not saved.
+    preview: Option<Lighting>,
     refused_until: Option<Instant>,
     read_failures: u32,
     last: Option<Reading>,
+    /// False in demo mode: keyboard lighting is skipped, so no real device is touched.
+    keyboard: bool,
     history: VecDeque<Reading>,
     warnings: VecDeque<Warning>,
     started: Instant,
@@ -61,7 +78,7 @@ pub struct Controller {
 
 impl Controller {
     /// Hands control to the firmware, then applies the saved mode and its lighting.
-    pub fn start(ec: Ec, settings_path: PathBuf, update: TableUpdate) -> Controller {
+    pub fn start(ec: Ec, settings_path: PathBuf, update: TableUpdate, keyboard: bool) -> Controller {
         let mut c = Controller {
             ec,
             settings: Settings::default(),
@@ -70,9 +87,13 @@ impl Controller {
             rules: SafetyRules::default(),
             applied: None,
             hold_off: false,
+            fans_due: false,
+            lighting_due: false,
+            preview: None,
             refused_until: None,
             read_failures: 0,
             last: None,
+            keyboard,
             history: VecDeque::with_capacity(HISTORY_LEN),
             warnings: VecDeque::new(),
             started: Instant::now(),
@@ -89,7 +110,7 @@ impl Controller {
         log::info!("mode {}", c.settings.mode.name());
         c.apply_fan_mode();
         c.step_fans(None);
-        c.apply_lighting(c.settings.mode);
+        c.apply_lighting();
         c
     }
 
@@ -195,17 +216,27 @@ impl Controller {
         ));
     }
 
-    fn apply_lighting(&mut self, mode: Mode) {
-        let Some(l) = self.settings.lighting.get(mode).cloned() else { return };
+    /// Shows the lighting being previewed, or else the lighting in use in the current mode. With
+    /// no lighting set yet, the lights are left as they are.
+    fn apply_lighting(&mut self) {
+        let mode = self.settings.mode;
+        let Some(l) = self.preview.clone().or_else(|| self.settings.lighting.in_use(mode).cloned()) else {
+            return;
+        };
         if let Err(e) = self.light(&l) {
-            self.warn(format!("lighting for {} not applied: {e}", mode.name()));
+            let what = if self.preview.is_some() {
+                "lighting preview".into()
+            } else {
+                format!("lighting for {}", mode.name())
+            };
+            self.warn(format!("{what} not applied: {e}"));
         }
     }
 
     fn light(&self, l: &Lighting) -> lapwind_core::Result<()> {
-        if let Some(k) = l.keyboard {
+        if self.keyboard {
             let kb = Keyboard::open()?;
-            match k {
+            match l.keyboard {
                 KeyboardLight::Off => kb.off()?,
                 KeyboardLight::Colour { colour, brightness } => {
                     kb.solid(colour, Brightness::new(brightness)?)?
@@ -216,19 +247,27 @@ impl Controller {
             }
         }
         match l.lightbar {
-            Some(LightbarLight::Off) => lightbar::off(&self.ec)?,
-            Some(LightbarLight::Colour { colour }) => lightbar::solid(&self.ec, colour)?,
-            Some(LightbarLight::Rainbow) => lightbar::rainbow(&self.ec)?,
-            None => {}
+            LightbarLight::Off => lightbar::off(&self.ec)?,
+            LightbarLight::Colour { colour } => lightbar::solid(&self.ec, colour)?,
+            LightbarLight::Rainbow => lightbar::rainbow(&self.ec)?,
         }
         Ok(())
     }
 
     /// One pass of the control loop, about once a second.
+    #[cfg(test)]
     pub fn tick(&mut self) {
-        self.ticks += 1;
-        let reading = match Snapshot::read(&self.ec) {
-            Ok(s) => {
+        self.tick_unless(&|| false);
+    }
+
+    /// One pass of the control loop, unless `stop` says a command is waiting before the sensor
+    /// round is complete: then nothing is decided and false is returned, so the command can be
+    /// handled and the round run again.
+    pub fn tick_unless(&mut self, stop: &dyn Fn() -> bool) -> bool {
+        self.finish();
+        let reading = match Snapshot::read_unless(&self.ec, stop) {
+            Ok(None) => return false,
+            Ok(Some(s)) => {
                 self.read_failures = 0;
                 Some(Reading {
                     time: now(),
@@ -247,6 +286,7 @@ impl Controller {
                 None
             }
         };
+        self.ticks += 1;
 
         if let Some(r) = reading {
             self.rules.fans([0, 1].map(|f| (r.fan_rpm[f], r.fan_percent[f])));
@@ -287,6 +327,7 @@ impl Controller {
                 self.history.push_back(r);
             }
         }
+        true
     }
 
     /// Runs the chosen mode's fan setting, or leaves the fans to the firmware while a safety
@@ -361,15 +402,29 @@ impl Controller {
             self.applied = None;
             return;
         }
+        // From Turbo (0x50) the mode button only clears the turbo bit, leaving boost (0x40): seen in
+        // hardware test T-HW-08. That is the button's step out of Turbo, to Gaming; followed as
+        // Turbo, the button would be stuck there.
+        if self.applied == Some(FanMode::TurboBoost) && raw == FanMode::Boost as u8 {
+            self.end_trial("mode button pressed");
+            log::info!("mode button: Gaming (the firmware left Turbo as 0x40)");
+            self.applied = Some(FanMode::Boost);
+            return self.switch_to(Mode::Gaming);
+        }
+        // The laptop's mode button and fan key write this register themselves. The firmware's
+        // turbo (0x10) and boost (0x40) both mean Turbo, which then writes its own value.
         match FanMode::from_raw(raw) {
             Some(m) => {
                 let mode = Mode::from_fan_mode(m);
                 self.end_trial("mode changed by other software");
-                self.warn(format!("fan mode changed to {} by other software; following it", mode.name()));
+                log::info!(
+                    "mode changed to {} by the mode button or other software; following it",
+                    mode.name()
+                );
+                // Already in the register: recorded, so it is not written again, then the rest of
+                // the mode (its fan setting and lighting) follows as for a choice in the app.
                 self.applied = Some(m);
-                self.settings.mode = mode;
-                self.save_settings();
-                self.apply_lighting(mode);
+                self.switch_to(mode);
             }
             None => {
                 self.warn(format!(
@@ -381,27 +436,82 @@ impl Controller {
         }
     }
 
+    /// The mode button was pressed. With custom fan tables on, the firmware only reports the
+    /// press; otherwise it has also stepped the fan mode itself, which the register shows.
+    fn mode_button(&mut self) {
+        let raw = match self.ec.read(ReadReg::FanMode) {
+            Ok(r) => r,
+            Err(e) => return self.warn(format!("mode button: could not read the fan mode: {e}")),
+        };
+        if self.applied.is_some_and(|a| a as u8 != raw) {
+            return self.changed_elsewhere(raw);
+        }
+        // Without the manual-control bit the firmware steps the mode itself, perhaps a moment
+        // after the event: then the next sensor round sees it, and stepping here would step twice.
+        match self.ec.read(ControlBit::Manual.register()) {
+            Ok(v) if ControlBit::Manual.is_set(v) => {}
+            Ok(_) => return,
+            Err(e) => return self.warn(format!("mode button: could not read the control bits: {e}")),
+        }
+        let mode = self.settings.mode.button_next();
+        self.end_trial("mode button pressed");
+        log::info!("mode button: {}", mode.name());
+        self.switch_to(mode);
+    }
+
+    /// Lets fan table jobs stop early while commands wait (counted in `waiting`).
+    pub fn interrupt_with(&mut self, waiting: std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        self.fans.interrupt_with(waiting);
+    }
+
+    /// Work a command left for after its reply: the fan step and the lighting of a new mode.
+    pub fn finish(&mut self) {
+        if std::mem::take(&mut self.fans_due) {
+            self.step_fans(None);
+        }
+        if std::mem::take(&mut self.lighting_due) {
+            self.apply_lighting();
+        }
+    }
+
+    /// What the service is doing now.
+    pub fn status(&self) -> Status {
+        Status {
+            version: env!("CARGO_PKG_VERSION").into(),
+            mode: self.settings.mode,
+            safety: self.rules.verdict(),
+            reading: self.last,
+            warnings: self.warnings.iter().cloned().collect(),
+            uptime_s: self.started.elapsed().as_secs(),
+            fans: FanStatus {
+                control: self.settings.fans.get(self.settings.mode).cloned().unwrap_or_default(),
+                active: self.fans.active(),
+                applying: self.fans.busy(),
+                floor_percent: self.fans.floors(),
+                targets: self.fans.targets(),
+                trial_left_s: self
+                    .trial
+                    .as_ref()
+                    .map(|t| t.until.saturating_duration_since(Instant::now()).as_secs()),
+            },
+        }
+    }
+
+    /// Publishes what clients may read without waiting for the loop.
+    pub fn publish(&self, board: &Mutex<Board>) {
+        let mut b = board.lock().unwrap_or_else(|e| e.into_inner());
+        b.status = Some(self.status());
+        b.settings = Some(self.settings.clone());
+        b.history.clone_from(&self.history);
+    }
+
     pub fn handle(&mut self, request: Request) -> Reply {
         match request {
-            Request::Status => Reply::Status(Box::new(Status {
-                version: env!("CARGO_PKG_VERSION").into(),
-                mode: self.settings.mode,
-                safety: self.rules.verdict(),
-                reading: self.last,
-                warnings: self.warnings.iter().cloned().collect(),
-                uptime_s: self.started.elapsed().as_secs(),
-                fans: FanStatus {
-                    control: self.settings.fans.get(self.settings.mode).cloned().unwrap_or_default(),
-                    active: self.fans.active(),
-                    applying: self.fans.busy(),
-                    floor_percent: self.fans.floors(),
-                    targets: self.fans.targets(),
-                    trial_left_s: self
-                        .trial
-                        .as_ref()
-                        .map(|t| t.until.saturating_duration_since(Instant::now()).as_secs()),
-                },
-            })),
+            Request::Status => Reply::Status(Box::new(self.status())),
+            Request::ModeButton => {
+                self.mode_button();
+                Reply::Done { message: self.mode_message() }
+            }
             Request::SetMode { mode } => {
                 self.choose(mode);
                 Reply::Done { message: self.mode_message() }
@@ -431,19 +541,64 @@ impl Controller {
                 None => Reply::Error { message: "no fan setting is on trial".into() },
             },
             Request::SetLighting { mode, lighting } => {
+                if let Err(e) = lighting.check() {
+                    return Reply::Error { message: e };
+                }
+                let lights = &mut self.settings.lighting;
+                // Whether this is the lighting the lights show now.
+                let in_use = match mode {
+                    None => !lights.per_mode,
+                    Some(m) => lights.per_mode && m == self.settings.mode,
+                };
+                let what = match mode {
+                    None => {
+                        lights.all = Some(lighting);
+                        "lighting for all modes".to_string()
+                    }
+                    Some(m) => {
+                        lights.set(m, lighting);
+                        format!("lighting for {}", m.name())
+                    }
+                };
+                self.save_settings();
+                if in_use {
+                    self.preview = None;
+                    self.lighting_due = true;
+                }
+                Reply::Done { message: format!("{what} saved") }
+            }
+            Request::SetLightingPerMode { on } => {
+                self.settings.lighting.set_per_mode(on);
+                self.save_settings();
+                self.preview = None;
+                self.lighting_due = true;
+                log::info!("lighting per mode {}", if on { "on" } else { "off" });
+                Reply::Done {
+                    message: if on { "each mode has its own lighting" } else { "one lighting for all modes" }
+                        .into(),
+                }
+            }
+            Request::PreviewLighting { lighting } => {
                 if let Some(Err(e)) = lighting.as_ref().map(Lighting::check) {
                     return Reply::Error { message: e };
                 }
-                self.settings.lighting.set(mode, lighting);
-                self.save_settings();
-                if mode == self.settings.mode {
-                    self.apply_lighting(mode);
+                if lighting != self.preview {
+                    match (self.preview.is_some(), lighting.is_some()) {
+                        (false, true) => log::info!("previewing a lighting being edited"),
+                        (true, false) => log::info!("lighting preview ended"),
+                        _ => {}
+                    }
+                    self.preview = lighting;
+                    self.lighting_due = true;
                 }
-                Reply::Done { message: format!("lighting for {} saved", mode.name()) }
+                Reply::Done { message: "preview".into() }
             }
+
             Request::History { since } => Reply::History {
                 samples: self.history.iter().filter(|r| since.is_none_or(|s| r.time > s)).copied().collect(),
             },
+            // What is in force now, including a setting on trial.
+            Request::Settings => Reply::Settings(Box::new(self.settings.clone())),
         }
     }
 
@@ -490,6 +645,12 @@ impl Controller {
 
     fn choose(&mut self, mode: Mode) {
         log::info!("mode {} chosen", mode.name());
+        self.switch_to(mode);
+    }
+
+    /// Everything a mode change does: the fan mode, the mode's fan setting, and its own lighting
+    /// when per-mode lighting is on. It also ends a lighting preview.
+    fn switch_to(&mut self, mode: Mode) {
         if self.trial.as_ref().is_some_and(|t| t.mode != mode) {
             self.end_trial("another mode chosen");
         }
@@ -499,8 +660,13 @@ impl Controller {
         self.save_settings();
         self.apply_fan_mode();
         self.fans.retry_now();
-        self.step_fans(None);
-        self.apply_lighting(mode);
+        // The rest right after the reply: the mode light changes with the register, and a
+        // table job or the keyboard (up to a few hundred ms) need not hold the answer back.
+        self.fans_due = true;
+        self.lighting_due = self.settings.lighting.per_mode || self.preview.is_some();
+        if self.preview.take().is_some() {
+            log::info!("lighting preview ended by the mode change");
+        }
     }
 
     fn mode_message(&self) -> String {
@@ -562,17 +728,20 @@ mod tests {
         f.set(base + 1, lo);
     }
 
+    /// Quiet with both fans linked to a curve from the hotter chip.
+    const QUIET_CURVE: &str = "mode = \"quiet\"\n\n[fans.quiet]\ncontrol = \"curve\"\nsource = \"hotter\"\ncurve = [[50, 30], [70, 60]]\n";
+
     /// A controller in Quiet with both fans linked to a curve from the hotter chip.
     fn running(f: &FakeController, name: &str) -> Controller {
+        running_with(f, name, QUIET_CURVE)
+    }
+
+    fn running_with(f: &FakeController, name: &str, settings: &str) -> Controller {
         let dir = std::env::temp_dir().join(format!("lapwind-test-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.toml");
-        std::fs::write(
-            &path,
-            "mode = \"quiet\"\n\n[fans.quiet]\ncontrol = \"curve\"\nsource = \"hotter\"\ncurve = [[50, 30], [70, 60]]\n",
-        )
-        .unwrap();
-        let mut c = Controller::start(f.ec().unwrap(), path, TableUpdate::InPlace);
+        std::fs::write(&path, settings).unwrap();
+        let mut c = Controller::start(f.ec().unwrap(), path, TableUpdate::InPlace, false);
         settle(&mut c);
         assert_eq!(f.get(CURVES) & 0x04, 0x04, "custom curves not switched on at start");
         c
@@ -618,7 +787,7 @@ mod tests {
         temps(&f, 60, 55);
         ticks(&mut c, 11);
         settle(&mut c);
-        assert_eq!((f.get(MODE), f.get(CURVES) & 0x04), (0x00, 0x04));
+        assert_eq!((f.get(MODE), f.get(CURVES) & 0x04), (0xA0, 0x04));
 
         // A fan that stops while asked to turn: the same.
         fan_rpm(&f, 2, 0);
@@ -627,7 +796,7 @@ mod tests {
         fan_rpm(&f, 2, 4700);
         ticks(&mut c, 11);
         settle(&mut c);
-        assert_eq!((f.get(MODE), f.get(CURVES) & 0x04), (0x00, 0x04));
+        assert_eq!((f.get(MODE), f.get(CURVES) & 0x04), (0xA0, 0x04));
 
         // Unreadable temperatures for a minute: the firmware's own table, not the custom one.
         f.stick(0x43E, 0);
@@ -712,7 +881,9 @@ mod tests {
             assert!(n < 60, "load not finished after 60 ticks");
         }
         assert!(most <= MOST_PER_TICK, "{most} calls in one tick");
-        assert!(n > 5, "the load was not spread over ticks ({n})");
+        // The earlier load left the tables known, so only the changed bytes are read and written,
+        // but still over several ticks.
+        assert!(n > 2, "the load was not spread over ticks ({n})");
         assert_eq!(f.get(CURVES) & 0x04, 0x04);
 
         // Another full load, and an overheat part-way through: full speed within two readings,
@@ -726,5 +897,198 @@ mod tests {
         assert!(!c.fans.busy());
         ticks(&mut c, 8);
         assert_eq!(f.get(CURVES) & 0x04, 0x00, "custom tables back on during full speed");
+    }
+}
+
+#[cfg(test)]
+mod mode_button_tests {
+    use super::*;
+    use lapwind_core::ec::fake::FakeController;
+
+    const MODE: u16 = 0x751;
+    const CURVES: u16 = 0x7C6;
+
+    fn laptop() -> FakeController {
+        let f = FakeController::new(&[(0x78E, 0x68), (0x75B, 80), (0x75C, 80)]);
+        f.set(0x43E, 55);
+        f.set(0x44F, 50);
+        for base in [0x464, 0x46C] {
+            f.set(base, 0x09);
+            f.set(base + 1, 0x60);
+        }
+        f
+    }
+
+    fn start(f: &FakeController, name: &str) -> Controller {
+        let dir = std::env::temp_dir().join(format!("lapwind-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(
+            &path,
+            "mode = \"quiet\"\n\n[fans.quiet]\ncontrol = \"curve\"\nsource = \"hotter\"\ncurve = [[50, 30], [70, 60]]\n\n\
+             [fans.gaming]\ncontrol = \"target\"\ncpu_c = 75\ngpu_c = 70\nlinked = true\n",
+        )
+        .unwrap();
+        let mut c = Controller::start(f.ec().unwrap(), path, TableUpdate::InPlace, false);
+        settle(&mut c);
+        c
+    }
+
+    /// Ticks until no table job is under way; returns the ticks it took.
+    fn settle(c: &mut Controller) -> usize {
+        for n in 1..=80 {
+            c.tick();
+            if !c.fans.busy() {
+                return n;
+            }
+        }
+        panic!("table job still under way after 80 ticks");
+    }
+
+    fn ticks(c: &mut Controller, n: usize) {
+        for _ in 0..n {
+            c.tick();
+        }
+    }
+
+    fn status(c: &mut Controller) -> Status {
+        match c.handle(Request::Status) {
+            Reply::Status(s) => *s,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    /// T-SVC-07: each mode must write the value the laptop's mode button uses for it, so the
+    /// mode light and the app agree (seen twice: Gaming and Turbo, then Quiet and Gaming, were
+    /// swapped); Turbo must be both fans at 100% (requirement F2, lost once).
+    /// Every mode change after Turbo must leave full speed.
+    #[test]
+    fn modes_write_the_mode_buttons_values() {
+        let f = laptop();
+        let mut c = start(&f, "values");
+        let modes = [
+            (Mode::Gaming, 0x00),
+            (Mode::Turbo, 0x50),
+            (Mode::Quiet, 0xA0),
+            (Mode::Turbo, 0x50),
+            (Mode::Gaming, 0x00),
+        ];
+        for (mode, raw) in modes {
+            c.handle(Request::SetMode { mode });
+            ticks(&mut c, 2);
+            assert_eq!(f.get(MODE), raw, "{}", mode.name());
+        }
+    }
+
+    /// T-SVC-08: with custom fan tables off, the mode button writes the register itself. The
+    /// service must follow it whole (the mode and that mode's fan setting) and never write its
+    /// old mode back, or the light and the fans disagree (seen in use).
+    #[test]
+    fn follows_the_mode_button() {
+        let f = laptop();
+        let mut c = start(&f, "button");
+        ticks(&mut c, 3);
+
+        // The button's order from Quiet (0xA0): the firmware's turbo (0x10), followed as Turbo,
+        // which then writes its own full-speed value.
+        f.set(MODE, 0x10);
+        ticks(&mut c, 3);
+        settle(&mut c);
+        assert_eq!(status(&mut c).mode.name(), "Turbo");
+        assert_eq!(f.get(CURVES) & 0x04, 0, "custom tables still on in Turbo");
+        assert_eq!(f.get(MODE), 0x50, "Turbo not at full speed");
+
+        // Then Gaming (0x00): Gaming's targets take over.
+        f.set(MODE, 0x00);
+        ticks(&mut c, 3);
+        settle(&mut c);
+        let s = status(&mut c);
+        assert_eq!(s.mode.name(), "Gaming");
+        assert!(s.fans.targets.is_some(), "Gaming's targets not in use");
+        assert_eq!(f.get(MODE), 0x00, "old mode written back");
+
+        // Then Quiet (0xA0): the curve again.
+        f.set(MODE, 0xA0);
+        ticks(&mut c, 3);
+        settle(&mut c);
+        assert_eq!(status(&mut c).mode.name(), "Quiet");
+        assert_eq!(f.get(CURVES) & 0x04, 0x04, "Quiet's curve not loaded again");
+
+        // The fan key's full speed (0x40): followed as Turbo.
+        f.set(MODE, 0x40);
+        ticks(&mut c, 3);
+        assert_eq!((status(&mut c).mode.name(), f.get(MODE)), ("Turbo", 0x50));
+
+        // The button from Turbo (0x50) leaves 0x40 (T-HW-08): that is Gaming next, not Turbo again.
+        f.set(MODE, 0x40);
+        ticks(&mut c, 3);
+        assert_eq!((status(&mut c).mode.name(), f.get(MODE)), ("Gaming", 0x00), "button stuck in Turbo");
+    }
+
+    /// T-SVC-09: with custom fan tables on (manual-control bit set), the firmware only reports a
+    /// press of the mode button and leaves the register alone; unhandled, the button does nothing
+    /// (seen 2026-12-15). With the bit clear the firmware steps the register itself, so the press
+    /// must not step it a second time, even if the event comes before the register changes.
+    #[test]
+    fn steps_the_mode_on_a_reported_button_press() {
+        const MANUAL: u16 = 0x741;
+        let f = laptop();
+        let mut c = start(&f, "press");
+        ticks(&mut c, 3);
+        let press = |c: &mut Controller| {
+            c.handle(Request::ModeButton);
+            ticks(c, 2);
+            settle(c);
+        };
+
+        // Quiet has a curve, so the bit is set: Lapwind steps to Turbo.
+        assert_eq!(f.get(MANUAL) & 0x01, 0x01);
+        press(&mut c);
+        assert_eq!((status(&mut c).mode.name(), f.get(MODE)), ("Turbo", 0x50));
+
+        // Turbo has no tables, so the bit is clear: the event alone changes nothing ...
+        assert_eq!(f.get(MANUAL) & 0x01, 0x00);
+        press(&mut c);
+        assert_eq!((status(&mut c).mode.name(), f.get(MODE)), ("Turbo", 0x50), "stepped twice");
+        // ... and the firmware's own step is followed.
+        f.set(MODE, 0x00);
+        press(&mut c);
+        assert_eq!((status(&mut c).mode.name(), f.get(MODE)), ("Gaming", 0x00));
+
+        // Gaming's targets set the bit again: Lapwind steps to Quiet.
+        assert_eq!(f.get(MANUAL) & 0x01, 0x01);
+        press(&mut c);
+        assert_eq!((status(&mut c).mode.name(), f.get(MODE)), ("Quiet", 0xA0));
+    }
+
+    /// T-SVC-10: switching back to a mode whose fan tables Lapwind already wrote must not read
+    /// all 96 table bytes again (about 40 s of "Applying" in use, seen 2026-12-15); and tables
+    /// changed behind Lapwind's back must still be caught before custom curves go on.
+    #[test]
+    fn switching_back_only_spot_checks_known_tables() {
+        let f = laptop();
+        let mut c = start(&f, "known");
+        c.handle(Request::SetMode { mode: Mode::Turbo });
+        ticks(&mut c, 2);
+        let before = f.calls();
+        c.handle(Request::SetMode { mode: Mode::Quiet });
+        let ticked = settle(&mut c);
+        // Each tick reads the sensors (10 calls); the load itself must be far under 96 reads.
+        let load = f.calls() - before - 10 * ticked;
+        assert!(load < 30, "{load} controller calls to switch back");
+        assert_eq!(f.get(CURVES) & 0x04, 0x04);
+
+        // Something rewrites the tables while curves are off: the load checks every byte.
+        c.handle(Request::SetMode { mode: Mode::Turbo });
+        ticks(&mut c, 2);
+        let table: Vec<u8> = (0..96).map(|i| f.get(0xF00 + i)).collect();
+        for (i, v) in (0u16..).zip(&table) {
+            f.set(0xF00 + i, v ^ 0x01);
+        }
+        c.handle(Request::SetMode { mode: Mode::Quiet });
+        settle(&mut c);
+        for (i, v) in (0u16..).zip(&table) {
+            assert_eq!(f.get(0xF00 + i), *v, "table byte {i} not corrected");
+        }
     }
 }

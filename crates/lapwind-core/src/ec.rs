@@ -80,18 +80,31 @@ impl Control {
     }
 }
 
-/// The controller's fan mode register (`0x751`). Only the three tested values exist.
+/// The controller's fan mode register (`0x751`). Bits as the Linux uniwill driver names them: 0x10
+/// turbo, 0x20 high, 0x40 boost, 0x80 user. The laptop's mode button cycles 0x10, 0x00, 0xA0
+/// (seen 2026-12-15), and its mode light shows them as high, middle and low (user's report,
+/// 2026-12-15). Boost is separate: both fans at full speed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FanMode {
+    /// Middle on the mode light; also what Lapwind hands back when it stops.
     Normal = 0x00,
+    /// Low on the mode light.
+    UserHigh = 0xA0,
+    /// High on the mode light.
     Turbo = 0x10,
+    /// Both fans at full speed.
     Boost = 0x40,
+    /// Turbo and boost bits together: hoped to give both fans at full speed with the high light
+    /// (hardware test T-HW-08). Lapwind's Turbo.
+    TurboBoost = 0x50,
 }
 
 impl FanMode {
     pub fn from_raw(raw: u8) -> Option<FanMode> {
-        [FanMode::Normal, FanMode::Turbo, FanMode::Boost].into_iter().find(|m| *m as u8 == raw)
+        [FanMode::Normal, FanMode::UserHigh, FanMode::Turbo, FanMode::Boost, FanMode::TurboBoost]
+            .into_iter()
+            .find(|m| *m as u8 == raw)
     }
 }
 

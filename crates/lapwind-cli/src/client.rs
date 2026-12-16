@@ -1,16 +1,14 @@
 //! Commands that talk to the Lapwind service over its pipe.
 
-use std::io::{self, BufRead, BufReader, Write};
-
-use interprocess::local_socket::{GenericNamespaced, Stream, prelude::*};
 use lapwind_core::{
     Error, Result, Rgb,
+    client::{Failure, ask},
     control::{CurveSetup, FanControl, FanRule, Source},
     curve::{Curve, Point},
     ec::{Ec, FanMode},
     fan::{self, Mode},
     keyboard::{Direction, PaletteColour},
-    protocol::{PIPE_NAME, Reading, Reply, Request, decode, encode},
+    protocol::{Reading, Reply, Request, encode},
     safety::{Reason, Verdict},
     settings::{KeyboardLight, LightbarLight, Lighting},
     target::Targets,
@@ -20,8 +18,10 @@ use crate::EffectArg;
 
 #[derive(clap::Args)]
 pub struct LightingArgs {
-    /// The mode this lighting belongs to
-    mode: Mode,
+    /// Save it as this mode's own lighting (used while per-mode lighting is on). Without it:
+    /// the lighting for every mode
+    #[arg(long)]
+    mode: Option<Mode>,
     /// Keyboard: off, or one colour (RRGGBB or a name such as red)
     #[arg(long, conflicts_with = "keyboard_effect")]
     keyboard: Option<String>,
@@ -34,36 +34,9 @@ pub struct LightingArgs {
     /// Light bar: off, rainbow, or a colour
     #[arg(long)]
     lightbar: Option<String>,
-    /// Leave the lighting alone in this mode
-    #[arg(long, conflicts_with_all = ["keyboard", "keyboard_effect", "lightbar"])]
-    clear: bool,
-}
-
-enum Failure {
-    /// Nothing is listening.
-    NotRunning,
-    Other(String),
-}
-
-fn ask(request: &Request) -> std::result::Result<Reply, Failure> {
-    let name = PIPE_NAME.to_ns_name::<GenericNamespaced>().map_err(|e| Failure::Other(e.to_string()))?;
-    let stream = Stream::connect(name).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => Failure::NotRunning,
-        io::ErrorKind::PermissionDenied => Failure::Other(
-            "the service refused the connection: run this from a terminal opened with \"Run as administrator\"".into(),
-        ),
-        _ => Failure::Other(format!("could not reach the service: {e}")),
-    })?;
-    let mut reader = BufReader::new(stream);
-    let talk = |r: &mut BufReader<Stream>| -> io::Result<String> {
-        r.get_mut().write_all(encode(request).as_bytes())?;
-        let mut line = String::new();
-        r.read_line(&mut line)?;
-        Ok(line)
-    };
-    let line =
-        talk(&mut reader).map_err(|e| Failure::Other(format!("lost the connection to the service: {e}")))?;
-    decode(&line).map_err(Failure::Other)
+    /// Each mode its own lighting (on), or one lighting for every mode (off)
+    #[arg(long, value_parser = ["on", "off"], conflicts_with_all = ["mode", "keyboard", "keyboard_effect", "lightbar"])]
+    per_mode: Option<String>,
 }
 
 /// Sends a request; a service-side error becomes this program's error.
@@ -74,7 +47,7 @@ fn request(r: &Request) -> Result<Reply> {
         Err(Failure::NotRunning) => Err(Error::Platform(
             "the Lapwind service is not running (start it with: lapwind-service --console)".into(),
         )),
-        Err(Failure::Other(m)) => Err(Error::Platform(m)),
+        Err(f) => Err(Error::Platform(f.to_string())),
     }
 }
 
@@ -129,7 +102,7 @@ pub fn status(json: bool) -> Result<()> {
 
 fn reading_line(r: &Reading) -> String {
     let mode = match FanMode::from_raw(r.fan_mode_raw) {
-        Some(m) => Mode::from_fan_mode(m).name().to_string(),
+        Some(m) => format!("{} (0x{:02X})", Mode::from_fan_mode(m).name(), m as u8),
         None => format!("0x{:02X}", r.fan_mode_raw),
     };
     format!(
@@ -157,35 +130,30 @@ pub fn history(minutes: u64) -> Result<()> {
 }
 
 pub fn lighting(a: LightingArgs) -> Result<()> {
-    let lighting = if a.clear {
-        None
-    } else {
-        let keyboard = match (a.keyboard.as_deref(), a.keyboard_effect) {
-            (Some("off"), _) => Some(KeyboardLight::Off),
-            (Some(c), _) => Some(KeyboardLight::Colour { colour: colour(c)?, brightness: a.brightness }),
-            (None, Some(e)) => Some(KeyboardLight::Effect {
-                effect: e.into(),
-                brightness: a.brightness,
-                speed: 5,
-                colour: PaletteColour::Random,
-                direction: Direction::Right,
-            }),
-            (None, None) => None,
-        };
-        let lightbar = match a.lightbar.as_deref() {
-            Some("off") => Some(LightbarLight::Off),
-            Some("rainbow") => Some(LightbarLight::Rainbow),
-            Some(c) => Some(LightbarLight::Colour { colour: colour(c)? }),
-            None => None,
-        };
-        if keyboard.is_none() && lightbar.is_none() {
-            return Err(Error::Platform(
-                "give --keyboard, --keyboard-effect or --lightbar, or --clear".into(),
-            ));
+    if let Some(on) = a.per_mode {
+        return done(&Request::SetLightingPerMode { on: on == "on" });
+    }
+    let keyboard = match (a.keyboard.as_deref(), a.keyboard_effect) {
+        (Some("off"), _) => KeyboardLight::Off,
+        (Some(c), _) => KeyboardLight::Colour { colour: colour(c)?, brightness: a.brightness },
+        (None, Some(e)) => KeyboardLight::Effect {
+            effect: e.into(),
+            brightness: a.brightness,
+            speed: 5,
+            colour: PaletteColour::Random,
+            direction: Direction::Right,
+        },
+        (None, None) => {
+            return Err(Error::Platform("give the keyboard: --keyboard or --keyboard-effect".into()));
         }
-        Some(Lighting { keyboard, lightbar })
     };
-    done(&Request::SetLighting { mode: a.mode, lighting })
+    let lightbar = match a.lightbar.as_deref() {
+        Some("off") => LightbarLight::Off,
+        Some("rainbow") => LightbarLight::Rainbow,
+        Some(c) => LightbarLight::Colour { colour: colour(c)? },
+        None => return Err(Error::Platform("give the light bar: --lightbar".into())),
+    };
+    done(&Request::SetLighting { mode: a.mode, lighting: Lighting { keyboard, lightbar } })
 }
 
 fn colour(s: &str) -> Result<Rgb> {
@@ -201,7 +169,7 @@ pub fn reset() -> Result<()> {
         }
         Ok(Reply::Error { message }) => Err(Error::Platform(format!("the service says: {message}"))),
         Ok(_) => Err(Error::Platform("unexpected reply from the service".into())),
-        Err(Failure::Other(m)) => Err(Error::Platform(m)),
+        Err(f @ (Failure::Refused | Failure::Other(_))) => Err(Error::Platform(f.to_string())),
         Err(Failure::NotRunning) => {
             let ec = Ec::open()?;
             fan::firmware_automatic(&ec)?;

@@ -36,6 +36,34 @@ impl Snapshot {
         })
     }
 
+    /// As [`Snapshot::read`], but stops between reads once `stop` says so, and then returns
+    /// `None`: a waiting command need not sit through a whole round (9 reads, about 1.4 s).
+    pub fn read_unless(ec: &Ec, stop: &dyn Fn() -> bool) -> Result<Option<Snapshot>> {
+        macro_rules! next {
+            ($e:expr) => {{
+                if stop() {
+                    return Ok(None);
+                }
+                $e?
+            }};
+        }
+        let cpu_c = next!(ec.read(ReadReg::CpuTemp));
+        let gpu_c = next!(ec.read(ReadReg::GpuTemp));
+        let mut fans = [Fan { rpm: 0, duty_percent: 0 }; 2];
+        for (f, (high, low, duty)) in [
+            (ReadReg::Fan1High, ReadReg::Fan1Low, ReadReg::Fan1Duty),
+            (ReadReg::Fan2High, ReadReg::Fan2Low, ReadReg::Fan2Duty),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fans[f].rpm = next!(ec.read_u16(high, low));
+            fans[f].duty_percent = duty_percent(next!(ec.read(duty)));
+        }
+        let mode_raw = next!(ec.read(ReadReg::FanMode));
+        Ok(Some(Snapshot { cpu_c, gpu_c, fans, mode_raw }))
+    }
+
     pub fn mode(&self) -> &'static str {
         match self.mode_raw {
             m if m & 0x40 != 0 => "full-speed boost",

@@ -32,7 +32,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Choose the fan mode: quiet, gaming or turbo
+    /// Choose the fan mode: quiet, gaming or turbo (both fans at 100%)
     Mode { mode: Mode },
     /// Firmware automatic in Quiet; works without the service too (needs administrator rights)
     Reset,
@@ -42,7 +42,7 @@ enum Command {
         #[arg(long, default_value_t = 5)]
         minutes: u64,
     },
-    /// Lighting the service applies when a mode is chosen
+    /// The lighting for every mode, or (with --mode) one mode's own; --per-mode on/off chooses which is used
     Lighting(client::LightingArgs),
     /// What the fans do in Quiet or Gaming: firmware automatic, a curve, or target temperatures.
     /// A change to the active mode is undone after 30 s unless kept with `keep`

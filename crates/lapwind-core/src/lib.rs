@@ -1,9 +1,12 @@
 //! Lapwind's hardware access for Uniwill GK7NXXR laptops. The evidence behind each value is in
 //! the project's hardware notes.
 
+#[cfg(feature = "client")]
+pub mod client;
 pub mod control;
 pub mod curve;
 pub mod ec;
+pub mod events;
 pub mod fan;
 pub mod keyboard;
 pub mod lightbar;

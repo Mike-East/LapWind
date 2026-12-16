@@ -6,6 +6,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
 };
 
 use super::{Ec, PROJECT_GK7NXXR, RawPort, ReadReg};
@@ -18,6 +19,7 @@ struct State {
     ignore_writes: bool,
     stuck: HashMap<u16, u8>,
     calls: usize,
+    call_time: Duration,
 }
 
 /// Cloning gives another handle to the same pretend controller.
@@ -64,9 +66,22 @@ impl FakeController {
         self.state().stuck.insert(addr, value);
     }
 
+    /// Makes every call take this long, as on the real controller (about 0.15 s), for trying
+    /// how the service feels. The pause is taken outside the lock.
+    pub fn call_time(&self, t: Duration) {
+        self.state().call_time = t;
+    }
+
     /// Controller calls (reads and writes) so far.
     pub fn calls(&self) -> usize {
         self.state().calls
+    }
+
+    fn pause(&self) {
+        let t = self.state().call_time;
+        if !t.is_zero() {
+            std::thread::sleep(t);
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -77,12 +92,14 @@ impl FakeController {
 
 impl RawPort for FakeController {
     fn read(&self, addr: u16) -> Result<u8> {
+        self.pause();
         let mut s = self.state();
         s.calls += 1;
         Ok(*s.stuck.get(&addr).or_else(|| s.regs.get(&addr)).unwrap_or(&0))
     }
 
     fn write(&self, addr: u16, value: u8) -> Result<()> {
+        self.pause();
         let mut s = self.state();
         s.calls += 1;
         s.writes.push((addr, value));

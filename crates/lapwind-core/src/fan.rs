@@ -11,12 +11,13 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
-    /// Firmware automatic in the controller's normal setting.
+    /// The mode light's low setting (controller value 0xA0).
     #[default]
     Quiet,
-    /// Firmware automatic in the controller's turbo setting.
+    /// The mode light's middle setting (0x00).
     Gaming,
-    /// Both fans at full speed (the controller's boost setting).
+    /// Both fans at 100%, with the mode light's high setting (0x50, pending hardware test T-HW-08).
+    /// No curve.
     Turbo,
 }
 
@@ -25,17 +26,28 @@ impl Mode {
 
     pub fn fan_mode(self) -> FanMode {
         match self {
-            Mode::Quiet => FanMode::Normal,
-            Mode::Gaming => FanMode::Turbo,
-            Mode::Turbo => FanMode::Boost,
+            Mode::Quiet => FanMode::UserHigh,
+            Mode::Gaming => FanMode::Normal,
+            Mode::Turbo => FanMode::TurboBoost,
         }
     }
 
+    /// The mode a controller value stands for. The firmware's own turbo (0x10, the high light,
+    /// where the mode button goes from Quiet) and boost (0x40, full speed) both mean Turbo.
     pub fn from_fan_mode(m: FanMode) -> Mode {
         match m {
-            FanMode::Normal => Mode::Quiet,
-            FanMode::Turbo => Mode::Gaming,
-            FanMode::Boost => Mode::Turbo,
+            FanMode::UserHigh => Mode::Quiet,
+            FanMode::Normal => Mode::Gaming,
+            FanMode::Turbo | FanMode::Boost | FanMode::TurboBoost => Mode::Turbo,
+        }
+    }
+
+    /// The mode after this one when the laptop's mode button is pressed: high, middle, low, high.
+    pub fn button_next(self) -> Mode {
+        match self {
+            Mode::Turbo => Mode::Gaming,
+            Mode::Gaming => Mode::Quiet,
+            Mode::Quiet => Mode::Turbo,
         }
     }
 

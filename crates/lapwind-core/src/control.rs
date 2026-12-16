@@ -28,7 +28,7 @@ pub enum FanControl {
 impl FanControl {
     pub fn check(&self, mode: Mode) -> Result<(), String> {
         match (self, mode) {
-            (_, Mode::Turbo) => Err("Turbo always runs both fans at full speed".into()),
+            (_, Mode::Turbo) => Err("Turbo always uses the firmware's own fan control".into()),
             (FanControl::Target(_), Mode::Quiet) => Err("target temperatures are a Gaming feature".into()),
             (FanControl::Target(t), _) => t.check(),
             (FanControl::Curve(c), _) => c.check(),

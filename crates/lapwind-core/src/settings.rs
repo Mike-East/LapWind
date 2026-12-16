@@ -17,9 +17,9 @@ use crate::{
 pub struct Settings {
     /// The mode chosen last, restored at start.
     pub mode: Mode,
-    /// Lighting applied when each mode is chosen. Absent: lighting is left alone.
-    pub lighting: ModeLighting,
-    /// What the fans do in Quiet and Gaming. Turbo is always full speed.
+    /// One lighting for every mode, or (an advanced choice) one for each mode.
+    pub lighting: LightingSettings,
+    /// What the fans do in Quiet and Gaming. Turbo always uses the firmware's own fan control.
     pub fans: ModeFans,
 }
 
@@ -48,15 +48,24 @@ impl ModeFans {
     }
 }
 
+/// One lighting for every mode (the default), or, as an advanced choice, one for each mode.
+/// There is no "leave unchanged": every lighting is complete.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ModeLighting {
+pub struct LightingSettings {
+    /// Each mode uses its own lighting. Off: `all` is used in every mode.
+    pub per_mode: bool,
+    /// The lighting for every mode. Absent until it is first set: until then Lapwind does not
+    /// touch the lights.
+    pub all: Option<Lighting>,
+    /// Each mode's own lighting, used while `per_mode` is on. Kept while it is off.
     pub quiet: Option<Lighting>,
     pub gaming: Option<Lighting>,
     pub turbo: Option<Lighting>,
 }
 
-impl ModeLighting {
+impl LightingSettings {
+    /// A mode's own lighting.
     pub fn get(&self, mode: Mode) -> Option<&Lighting> {
         match mode {
             Mode::Quiet => self.quiet.as_ref(),
@@ -64,21 +73,69 @@ impl ModeLighting {
             Mode::Turbo => self.turbo.as_ref(),
         }
     }
-    pub fn set(&mut self, mode: Mode, lighting: Option<Lighting>) {
+
+    pub fn set(&mut self, mode: Mode, lighting: Lighting) {
         *match mode {
             Mode::Quiet => &mut self.quiet,
             Mode::Gaming => &mut self.gaming,
             Mode::Turbo => &mut self.turbo,
-        } = lighting;
+        } = Some(lighting);
+    }
+
+    /// What the lights show in `mode`.
+    pub fn in_use(&self, mode: Mode) -> Option<&Lighting> {
+        if self.per_mode { self.get(mode).or(self.all.as_ref()) } else { self.all.as_ref() }
+    }
+
+    /// Turning per-mode lighting on gives every mode without its own lighting a copy of the
+    /// lighting for all modes, so no mode shows another's.
+    pub fn set_per_mode(&mut self, on: bool) {
+        if on {
+            for mode in Mode::ALL {
+                if self.get(mode).is_none()
+                    && let Some(all) = self.all.clone()
+                {
+                    self.set(mode, all);
+                }
+            }
+        }
+        self.per_mode = on;
+    }
+
+    /// Files from before 2026-12-15 had only per-mode lighting. The same lighting in every mode
+    /// that had one becomes the lighting for all modes; different ones turn per-mode on, and a
+    /// mode that had none gets a copy of the first.
+    fn upgrade(&mut self) {
+        if self.per_mode || self.all.is_some() {
+            return;
+        }
+        let present: Vec<Lighting> = Mode::ALL.iter().filter_map(|m| self.get(*m).cloned()).collect();
+        let Some(first) = present.first().cloned() else { return };
+        if present.iter().all(|l| *l == first) {
+            self.all = Some(first);
+        } else {
+            self.all = Some(first);
+            self.set_per_mode(true);
+        }
     }
 }
 
-/// Either part may be absent, which leaves that light as it is.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+/// The keyboard and the light bar, both always set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Lighting {
-    pub keyboard: Option<KeyboardLight>,
-    pub lightbar: Option<LightbarLight>,
+    /// Missing only in files from before 2026-12-15, which allowed "leave unchanged".
+    #[serde(default = "off_keyboard")]
+    pub keyboard: KeyboardLight,
+    #[serde(default = "off_lightbar")]
+    pub lightbar: LightbarLight,
+}
+
+fn off_keyboard() -> KeyboardLight {
+    KeyboardLight::Off
+}
+fn off_lightbar() -> LightbarLight {
+    LightbarLight::Off
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -125,14 +182,14 @@ impl Lighting {
     /// Checks every value against the hardware's limits.
     pub fn check(&self) -> Result<(), String> {
         match self.keyboard {
-            Some(KeyboardLight::Colour { brightness, .. }) => {
+            KeyboardLight::Colour { brightness, .. } => {
                 Brightness::new(brightness).map_err(|e| e.to_string())?;
             }
-            Some(KeyboardLight::Effect { brightness, speed, .. }) => {
+            KeyboardLight::Effect { brightness, speed, .. } => {
                 Brightness::new(brightness).map_err(|e| e.to_string())?;
                 Speed::new(speed).map_err(|e| e.to_string())?;
             }
-            Some(KeyboardLight::Off) | None => {}
+            KeyboardLight::Off => {}
         }
         Ok(())
     }
@@ -141,7 +198,10 @@ impl Lighting {
 impl Settings {
     /// Reads a settings file's text. An empty file gives the defaults.
     pub fn parse(text: &str) -> Result<Settings, String> {
-        let s: Settings = toml::from_str(text).map_err(|e| e.message().to_string())?;
+        let mut s: Settings = toml::from_str(text).map_err(|e| e.message().to_string())?;
+        if let Some(l) = &s.lighting.all {
+            l.check().map_err(|e| format!("lighting for all modes: {e}"))?;
+        }
         for mode in Mode::ALL {
             if let Some(l) = s.lighting.get(mode) {
                 l.check().map_err(|e| format!("lighting for {}: {e}", mode.name()))?;
@@ -150,6 +210,7 @@ impl Settings {
                 f.check(mode).map_err(|e| format!("fans in {}: {e}", mode.name()))?;
             }
         }
+        s.lighting.upgrade();
         Ok(s)
     }
 
@@ -202,5 +263,25 @@ mod tests {
         for text in damaged {
             assert!(Settings::parse(text).is_err(), "accepted: {text:?}");
         }
+    }
+
+    /// T-CORE-16: files written before 2026-12-15 kept lighting per mode, with "leave unchanged"
+    /// as a gap. Read wrongly, the colours chosen then are lost or a mode shows another's.
+    #[test]
+    fn old_lighting_files_carry_over() {
+        let red = "[lighting.quiet.keyboard]\nkind = \"colour\"\ncolour = \"#FF0000\"\nbrightness = 35\n\n[lighting.quiet.lightbar]\nkind = \"off\"\n";
+        let s = Settings::parse(red).unwrap();
+        let l = s.lighting.in_use(Mode::Gaming).expect("lighting lost");
+        assert!(!s.lighting.per_mode);
+        assert_eq!(l.keyboard, KeyboardLight::Colour { colour: Rgb { r: 255, g: 0, b: 0 }, brightness: 35 });
+        assert_eq!(l.lightbar, LightbarLight::Off);
+
+        // Different lighting in two modes: kept per mode; the third gets a copy, not nothing.
+        let two = format!("{red}[lighting.gaming.keyboard]\nkind = \"off\"\n");
+        let s = Settings::parse(&two).unwrap();
+        assert!(s.lighting.per_mode);
+        assert_eq!(s.lighting.in_use(Mode::Gaming).unwrap().keyboard, KeyboardLight::Off);
+        assert_eq!(s.lighting.in_use(Mode::Turbo), s.lighting.in_use(Mode::Quiet));
+        assert_eq!(Settings::parse(&s.to_text()).unwrap(), s);
     }
 }

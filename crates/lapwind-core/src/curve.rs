@@ -175,6 +175,10 @@ enum Op {
     /// Read a table byte and write it if it differs. Every byte is confirmed this way before
     /// custom curves go on.
     Byte(usize),
+    /// Read back a byte Lapwind already knows; if it differs, write it and [`Op::Recheck`].
+    Confirm(usize),
+    /// Turn every table byte into an [`Op::Byte`]: the tables were not as Lapwind left them.
+    Recheck,
     /// Write one duty in place, with curves on.
     Duty(usize),
 }
@@ -184,6 +188,7 @@ impl Op {
     fn max_calls(self) -> usize {
         match self {
             Op::CheckSupport => 1,
+            Op::Recheck => 0,
             Op::Duty(_) => 2,
             _ => 3,
         }
@@ -199,18 +204,34 @@ impl Op {
 /// curves are off and the firmware's own table runs the fans. A change in place writes only
 /// duties, with curves on, in an order that keeps both tables safe after every single write.
 /// On any failure the firmware is put back in charge.
+/// Table bytes as Lapwind last read or wrote them; `None` where unknown.
+pub type Known = [Option<u8>; TABLE_LEN];
+
+/// Known bytes a load reads back before trusting the rest; any difference means the full check.
+const SPOT_CHECKS: usize = 4;
+
 #[derive(Debug, Clone)]
 pub struct TableJob {
     tables: [FanTable; 2],
     want: [u8; TABLE_LEN],
+    known: Known,
+    rechecked: bool,
     ops: std::collections::VecDeque<Op>,
     in_place: bool,
     changed: usize,
 }
 
 impl TableJob {
-    /// A full load of both tables. The fan mode must already be Normal or Turbo (not Boost).
+    /// A full load of both tables, with nothing known about what the controller holds. The fan
+    /// mode must already be Normal or Turbo (not Boost).
     pub fn load(tables: &[FanTable; 2]) -> Result<TableJob> {
+        TableJob::load_known(tables, &[None; TABLE_LEN])
+    }
+
+    /// A full load, skipping the bytes `known` says already hold the wanted value. A few of those
+    /// are read back first; if any differs, every skipped byte is checked after all. A load after
+    /// Lapwind has written the tables once then takes a few calls instead of about 100.
+    pub fn load_known(tables: &[FanTable; 2], known: &Known) -> Result<TableJob> {
         if !tables.iter().all(FanTable::is_safe) {
             return Err(Error::Platform("refusing to load an unsafe fan table".into()));
         }
@@ -220,9 +241,16 @@ impl TableJob {
             Op::Set(ControlBit::Split),
             Op::Set(ControlBit::Manual),
         ];
-        ops.extend((0..TABLE_LEN).map(Op::Byte));
+        let want = TableJob::bytes(tables);
+        let (skipped, unknown): (Vec<usize>, Vec<usize>) =
+            (0..TABLE_LEN).partition(|&i| known[i] == Some(want[i]));
+        let every = skipped.len().div_ceil(SPOT_CHECKS).max(1);
+        ops.extend(skipped.iter().step_by(every).map(|&i| Op::Confirm(i)));
+        ops.extend(unknown.into_iter().map(Op::Byte));
         ops.push(Op::Set(ControlBit::Curves));
-        Ok(TableJob::new(tables, ops, false))
+        let mut job = TableJob::new(tables, ops, false);
+        job.known = *known;
+        Ok(job)
     }
 
     /// A change of duties only, to tables already loaded with curves on. Refused (before any
@@ -256,12 +284,35 @@ impl TableJob {
         Ok(TableJob::new(new, ops, true))
     }
 
-    fn new(tables: &[FanTable; 2], ops: Vec<Op>, in_place: bool) -> TableJob {
+    fn bytes(tables: &[FanTable; 2]) -> [u8; TABLE_LEN] {
         let mut want = [0; TABLE_LEN];
         for (w, v) in want.iter_mut().zip(tables.iter().flat_map(FanTable::bytes)) {
             *w = v;
         }
-        TableJob { tables: *tables, want, ops: ops.into(), in_place, changed: 0 }
+        want
+    }
+
+    fn new(tables: &[FanTable; 2], ops: Vec<Op>, in_place: bool) -> TableJob {
+        let want = TableJob::bytes(tables);
+        TableJob {
+            tables: *tables,
+            want,
+            known: [None; TABLE_LEN],
+            rechecked: false,
+            ops: ops.into(),
+            in_place,
+            changed: 0,
+        }
+    }
+
+    /// A spot check found the tables changed since Lapwind last saw them, so every byte was checked.
+    pub fn rechecked(&self) -> bool {
+        self.rechecked
+    }
+
+    /// What the controller's tables hold as far as this job has seen; all unknown after an error.
+    pub fn known(&self) -> &Known {
+        &self.known
     }
 
     /// The tables once this job is done.
@@ -282,15 +333,21 @@ impl TableJob {
     /// Carries on for at most `calls` controller calls (at least one step). `Ok(true)` once
     /// finished. On an error the firmware has been put back in charge, and the job is over.
     pub fn run(&mut self, ec: &Ec, calls: usize) -> Result<bool> {
+        self.run_unless(ec, calls, &|| false)
+    }
+
+    /// As [`TableJob::run`], but also stops after a step once `stop` says so.
+    pub fn run_unless(&mut self, ec: &Ec, calls: usize, stop: &dyn Fn() -> bool) -> Result<bool> {
         let mut spent = 0;
         while let Some(&op) = self.ops.front() {
-            if spent > 0 && spent + op.max_calls() > calls {
+            if spent > 0 && (spent + op.max_calls() > calls || stop()) {
                 return Ok(false);
             }
             match self.step(ec, op) {
                 Ok(n) => spent += n,
                 Err(e) => {
                     self.ops.clear();
+                    self.known = [None; TABLE_LEN];
                     let _ = crate::fan::firmware_automatic(ec);
                     return Err(e);
                 }
@@ -298,6 +355,19 @@ impl TableJob {
             self.ops.pop_front();
         }
         Ok(true)
+    }
+
+    /// Reads a table byte and writes it if it differs.
+    fn byte(&mut self, ec: &Ec, i: usize) -> Result<usize> {
+        let now = ec.read_table(i)?;
+        self.known[i] = Some(now);
+        if now == self.want[i] {
+            return Ok(1);
+        }
+        ec.write(EcWrite::Table(TableByte::new(i, self.want[i])))?;
+        self.known[i] = Some(self.want[i]);
+        self.changed += 1;
+        Ok(3)
     }
 
     fn step(&mut self, ec: &Ec, op: Op) -> Result<usize> {
@@ -326,16 +396,33 @@ impl TableJob {
                 ec.write(EcWrite::SetControlBit(Set::new(bit, now)))?;
                 Ok(3)
             }
-            Op::Byte(i) => {
-                if ec.read_table(i)? == self.want[i] {
-                    return Ok(1);
+            Op::Byte(i) => self.byte(ec, i),
+            Op::Confirm(i) => {
+                let calls = self.byte(ec, i)?;
+                if calls > 1 && !self.ops.iter().any(|o| matches!(o, Op::Recheck)) {
+                    // Something changed the tables since Lapwind last saw them: check every
+                    // skipped byte before curves go on (the last op).
+                    let last = self.ops.len() - 1;
+                    self.ops.insert(last, Op::Recheck);
                 }
-                ec.write(EcWrite::Table(TableByte::new(i, self.want[i])))?;
-                self.changed += 1;
-                Ok(3)
+                Ok(calls)
+            }
+            Op::Recheck => {
+                self.rechecked = true;
+                let last = self.ops.len() - 1;
+                let pending: Vec<usize> = self
+                    .ops
+                    .iter()
+                    .filter_map(|o| if let Op::Byte(i) = o { Some(*i) } else { None })
+                    .collect();
+                for i in (0..TABLE_LEN).filter(|i| !pending.contains(i)).rev() {
+                    self.ops.insert(last, Op::Byte(i));
+                }
+                Ok(0)
             }
             Op::Duty(i) => {
                 ec.write(EcWrite::Table(TableByte::new(i, self.want[i])))?;
+                self.known[i] = Some(self.want[i]);
                 self.changed += 1;
                 Ok(2)
             }

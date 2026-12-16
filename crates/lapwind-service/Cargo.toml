@@ -11,13 +11,11 @@ publish.workspace = true
 clap = { version = "4.6.10", features = ["derive"] }
 ctrlc = "3.5.4"
 interprocess = "2.4.11"
-lapwind-core = { path = "../lapwind-core" }
+lapwind-core = { path = "../lapwind-core", features = ["fake"] }
 log = "0.4.35"
 
 [target."cfg(windows)".dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
+widestring = "1"
 windows-service = "0.8.1"
 wmi = "0.18"
-
-[dev-dependencies]
-lapwind-core = { path = "../lapwind-core", features = ["fake"] }
